@@ -374,7 +374,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("failed");
     expect(outcome.output.source).toMatchObject({ commit: FULL_B });
     expect(outcome.output.pipelines).toMatchObject([{ build: 2302, result: "failed" }]);
-    expect(prCalls).toBe(4);
+    expect(prCalls).toBe(5);
   });
 
   it("returns the verdict established on the head that then closed", async () => {
@@ -1036,6 +1036,94 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.result).toBe("inconclusive");
     expect(outcome.output.reason).toBe("unconfirmed");
+  });
+
+  it("rechecks the head after the confirmation scan before reporting a result", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ hash: prCalls <= 2 ? RAW : RAW_B }));
+      }
+      if (url.pathname.includes("/commit/"))
+        return response({ hash: url.pathname.endsWith(RAW_B) ? FULL_B : FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("target.commit.hash") === FULL_B)
+          return response(page([pipeline(3801, { hash: FULL_B, result: "FAILED" })]));
+        return response(page([pipeline(3802, { hash: FULL })]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.source).toMatchObject({ commit: FULL_B });
+    expect(outcome.output.pipelines).toMatchObject([{ build: 3801, result: "failed" }]);
+  });
+
+  it("rescans before using a verdict established when the PR closes", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    let prCalls = 0;
+    let scans = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ state: prCalls === 1 ? "OPEN" : "MERGED" }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response(page([]));
+        scans++;
+        return response(
+          scans === 1
+            ? page([pipeline(3901)], next)
+            : page(
+                [
+                  pipeline(3902, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" }),
+                  pipeline(3901),
+                ],
+                next,
+              ),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 3902, result: "failed" }]);
+  });
+
+  it("clears an unidentified run when a later poll supplies its UUID", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) {
+          const keyless: Record<string, unknown> = pipeline(3701, {
+            prId: null,
+            state: "IN_PROGRESS",
+          });
+          delete keyless["uuid"];
+          return response(page([keyless]));
+        }
+        return response(page([pipeline(3701)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
   });
 
   it("rejects a pipeline page without a value list instead of passing", async () => {

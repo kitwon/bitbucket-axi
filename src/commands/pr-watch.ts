@@ -224,6 +224,30 @@ export async function watchPullRequest(
     return state;
   };
 
+  const confirm = async (): Promise<WatchReason | undefined> => {
+    const head = rawHead;
+    const state = applyPr(object(await request(prPath)));
+    if (rawHead !== head) return undefined;
+    scanned = false;
+    await listPipelines(request, ctx, id, fullHead);
+    scanned = true;
+    if (state !== "OPEN") {
+      progress(`pull request is ${state.toLowerCase()}`);
+      const closed = evaluate();
+      return closed.terminal ? closed.reason : "pr-closed";
+    }
+    const evaluation = evaluate();
+    if (!evaluation.terminal) return undefined;
+    const finalState = applyPr(object(await request(prPath)));
+    if (rawHead !== head) return undefined;
+    if (finalState !== "OPEN") {
+      progress(`pull request is ${finalState.toLowerCase()}`);
+      const closed = evaluate();
+      return closed.terminal ? closed.reason : "pr-closed";
+    }
+    return evaluation.reason;
+  };
+
   try {
     progress(`watching PR ${id} in ${ctx.nwo}`);
     for (;;) {
@@ -239,8 +263,14 @@ export async function watchPullRequest(
 
       if (state !== "OPEN") {
         progress(`pull request is ${state.toLowerCase()}`);
-        const evaluation = evaluate();
-        return finish(evaluation.terminal ? evaluation.reason : "pr-closed");
+        let closed = evaluate();
+        if (closed.terminal) {
+          scanned = false;
+          await listPipelines(request, ctx, id, fullHead);
+          scanned = true;
+          closed = evaluate();
+        }
+        return finish(closed.terminal ? closed.reason : "pr-closed");
       }
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
@@ -249,28 +279,13 @@ export async function watchPullRequest(
 
       const evaluation = evaluate();
       if (evaluation.terminal) {
-        // A terminal run only counts after the same head is still current.
-        const confirmedHead = rawHead;
-        const confirmState = applyPr(object(await request(prPath)));
-        if (confirmState !== "OPEN") {
-          progress(`pull request is ${confirmState.toLowerCase()}`);
-          const confirmed = evaluate();
-          return finish(confirmed.terminal ? confirmed.reason : "pr-closed");
-        }
-        if (rawHead === confirmedHead) {
-          scanned = false;
-          await listPipelines(request, ctx, id, fullHead);
-          scanned = true;
-          const confirmed = evaluate();
-          if (confirmed.terminal) {
-            progress(`result ${confirmed.reason}`);
-            return finish(confirmed.reason);
-          }
-          progress("pipelines changed while confirming the result; polling again");
+        const confirmed = await confirm();
+        if (!confirmed) {
+          progress("observations changed while confirming the result; polling again");
           continue;
         }
-        progress("pull request changed while confirming the result; polling again");
-        continue;
+        if (confirmed !== "pr-closed") progress(`result ${confirmed}`);
+        return finish(confirmed);
       }
 
       if (now() >= deadline) return finish(deadlineReason());
@@ -315,17 +330,19 @@ export async function watchPullRequest(
         const raw = value;
         const target = value["target"];
         const identity = pipelineIdentity(raw);
+        const keys = identityKeys(raw);
         const classification = classifyPipeline(target, sha, prId);
         if (classification === "ignore") {
-          if (identity) unidentified.delete(identity);
+          for (const key of keys) unidentified.delete(key);
           continue;
         }
         if (classification === "unidentified") {
+          for (const key of keys) unidentified.delete(key);
           if (identity) unidentified.add(identity);
           else unkeyedUnidentified = true;
           continue;
         }
-        if (identity) unidentified.delete(identity);
+        for (const key of keys) unidentified.delete(key);
         const run = selectedPipeline(raw, target);
         const best = pageBest.get(run.selector);
         if (!best || isNewer(run, best)) pageBest.set(run.selector, run);
@@ -422,6 +439,15 @@ function pipelineIdentity(raw: JsonObject): string | undefined {
   if (uuid) return uuid;
   const build = number(raw, "build_number");
   return build === undefined ? undefined : `build-${build}`;
+}
+
+function identityKeys(raw: JsonObject): string[] {
+  const keys: string[] = [];
+  const uuid = text(raw, "uuid");
+  const build = number(raw, "build_number");
+  if (uuid) keys.push(uuid);
+  if (build !== undefined) keys.push(`build-${build}`);
+  return keys;
 }
 
 function selectorOf(target: JsonObject): string {
