@@ -685,6 +685,53 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("unconfirmed");
   });
 
+  it("does not report no matching pipeline when a later poll scan is incomplete", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([]));
+        clock = 20_000;
+        return response(page([], next));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 20 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+  });
+
+  it("turns a stalled single-round request into an inconclusive result", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation((input, init) => {
+        const url = new URL(String(input));
+        if (!isPrRequest(url)) return Promise.reject(new Error(`unexpected request: ${url.pathname}`));
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      });
+
+      const pending = watch({ timeoutSeconds: 0 });
+      await vi.advanceTimersByTimeAsync(30_000);
+      const { outcome } = await pending;
+
+      expect(outcome.exitCode).toBe(3);
+      expect(outcome.output.result).toBe("inconclusive");
+      expect(outcome.output.reason).toBe("unconfirmed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("requires every selected selector to finish before passing", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());

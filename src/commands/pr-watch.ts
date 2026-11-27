@@ -121,6 +121,7 @@ export async function watchPullRequest(
         return await bitbucketRequest(path, { query, signal: controller.signal });
       } catch (error) {
         if (options.signal?.aborted) throw new EndWatch("interrupted");
+        if (controller.signal.aborted) throw new EndWatch(deadlineReason());
         if (!(error instanceof BitbucketHttpError) || error.status !== 429) {
           if (options.timeoutSeconds > 0 && now() >= deadline) throw new EndWatch(deadlineReason());
           throw error;
@@ -243,6 +244,7 @@ export async function watchPullRequest(
       }
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
+      scanned = false;
       await listPipelines(request, ctx, id, fullHead);
       scanned = true;
 
