@@ -117,10 +117,11 @@ async function openRequest(
     ]);
   }
   // A Downloads read answers 302 to storage; every other API request fails
-  // closed rather than re-sending the token somewhere else.
+  // closed rather than re-sending the token somewhere else. The query is not
+  // part of the read's identity, so only the resolved path is matched.
   const followRedirects =
     options.followRedirects ??
-    (DOWNLOADS_READ_RE.test(normalized) &&
+    (DOWNLOADS_READ_RE.test(url.pathname.replace(/^\/2\.0\//, "")) &&
       ["GET", "HEAD"].includes((options.method ?? "GET").toUpperCase()));
   for (const [key, value] of Object.entries(options.query ?? {})) {
     if (value !== undefined) url.searchParams.set(key, String(value));

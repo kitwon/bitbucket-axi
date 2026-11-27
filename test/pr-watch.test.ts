@@ -1848,6 +1848,40 @@ describe("pr watch", () => {
     expect(outcome.output.unidentified_pipelines).toBeUndefined();
   });
 
+  it("keeps a partial duplicate of a superseded run from becoming an unidentified target", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const newest = pipeline(7801, { createdOn: "2026-01-01T12:00:00Z" });
+        const superseded = pipeline(7802, {
+          createdOn: "2026-01-01T11:00:00Z",
+          result: "FAILED",
+        });
+        if (pipelineCalls === 1) return response(page([newest, superseded]));
+        if (pipelineCalls === 2) {
+          const partial: Record<string, unknown> = pipeline(7802, {
+            prId: null,
+            createdOn: "2026-01-01T11:00:00Z",
+            result: "FAILED",
+          });
+          delete partial["uuid"];
+          return response(page([newest, partial]));
+        }
+        return response(page([newest]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 7801, result: "successful" }]);
+  });
+
   it("keeps a gap when only an older fresh candidate hides the retained run and is then excluded", async () => {
     const next =
       "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +

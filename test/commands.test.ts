@@ -284,6 +284,18 @@ describe("Bitbucket commands", () => {
     expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("follow");
 
     fetchMock.mockReset();
+    fetchMock.mockResolvedValue(response({ ok: true }));
+    await apiCommand([
+      "/repositories/{workspace}/{repo}/downloads/shot.png?ref=main/screenshots",
+    ], ctx);
+    const downloadUrl = new URL(String(fetchMock.mock.calls[0]![0]));
+    expect(downloadUrl.pathname).toBe(
+      "/2.0/repositories/acme/widgets/downloads/shot.png",
+    );
+    expect(downloadUrl.searchParams.get("ref")).toBe("main/screenshots");
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("follow");
+
+    fetchMock.mockReset();
     fetchMock.mockResolvedValue(response({ id: 42 }));
     await apiCommand(["/repositories/{workspace}/{repo}/pullrequests/42"], ctx);
     expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("error");

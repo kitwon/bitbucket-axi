@@ -94,6 +94,10 @@ export async function watchPullRequest(
   let prUrl = "";
   const unidentified = new Map<string, Set<string>>();
   const excluded = new Set<string>();
+  // Identities of runs verified against this head. A partial duplicate of a
+  // run a newer run has superseded still belongs to a known run, so it must not
+  // become an unattributable target. Membership never makes a run selectable.
+  const knownIdentities = new Set<string>();
   // A selector whose selected run was excluded loses its candidate until a
   // fresh scan lists a qualifying run for it again; until then no verdict.
   const exclusionGaps = new Set<string>();
@@ -251,6 +255,7 @@ export async function watchPullRequest(
       selected.clear();
       unidentified.clear();
       excluded.clear();
+      knownIdentities.clear();
       exclusionGaps.clear();
       unkeyedUnidentified = false;
       scanned = false;
@@ -433,7 +438,7 @@ export async function watchPullRequest(
         }
         if (classification === "unidentified" && !known) {
           if (keys.length === 0) unkeyedUnidentified = true;
-          else rememberUnidentified(keys);
+          else if (!keys.some((key) => knownIdentities.has(key))) rememberUnidentified(keys);
           continue;
         }
         const resolved = takeUnidentified(identity);
@@ -441,6 +446,7 @@ export async function watchPullRequest(
           ...selectedPipeline(raw, target, known),
           aliases: [...new Set([...identity, ...resolved])],
         };
+        for (const key of identityKeysOf(run)) knownIdentities.add(key);
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
