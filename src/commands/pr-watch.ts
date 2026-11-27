@@ -50,7 +50,7 @@ interface Evaluation {
 
 interface SelectedPipeline {
   selector: string;
-  build?: number;
+  build: number;
   uuid: string;
   state: string;
   result: string;
@@ -112,8 +112,12 @@ export async function watchPullRequest(
       options.signal?.addEventListener("abort", cancel, { once: true });
       const timer = setTimeout(cancel, Math.max(1, Math.floor(budget)));
       try {
-        return await bitbucketRequest(path, { query, signal: controller.signal });
+        const payload = await bitbucketRequest(path, { query, signal: controller.signal });
+        if (options.signal?.aborted) throw new EndWatch("interrupted");
+        if (now() >= deadline) throw new EndWatch(deadlineReason());
+        return payload;
       } catch (error) {
+        if (error instanceof EndWatch) throw error;
         if (options.signal?.aborted) throw new EndWatch("interrupted");
         if (controller.signal.aborted) throw new EndWatch(deadlineReason());
         if (!(error instanceof BitbucketHttpError) || error.status !== 429) {
@@ -254,8 +258,16 @@ export async function watchPullRequest(
           return finish(confirmed.terminal ? confirmed.reason : "pr-closed");
         }
         if (rawHead === confirmedHead) {
-          progress(`result ${evaluation.reason}`);
-          return finish(evaluation.reason);
+          scanned = false;
+          await listPipelines(request, ctx, id, fullHead);
+          scanned = true;
+          const confirmed = evaluate();
+          if (confirmed.terminal) {
+            progress(`result ${confirmed.reason}`);
+            return finish(confirmed.reason);
+          }
+          progress("pipelines changed while confirming the result; polling again");
+          continue;
         }
         progress("pull request changed while confirming the result; polling again");
         continue;
@@ -299,11 +311,7 @@ export async function watchPullRequest(
       }
       const pageBest = new Map<string, SelectedPipeline>();
       for (const value of values) {
-        if (!isObject(value) || !isObject(value["target"])) {
-          throw new AxiError("Bitbucket returned an incomplete pipeline entry", "API_ERROR", [
-            "The watch cannot confirm this commit's pipelines from an entry without a target",
-          ]);
-        }
+        if (!isObject(value) || !isObject(value["target"])) throw incompleteEntry();
         const raw = value;
         const target = value["target"];
         const identity = pipelineIdentity(raw);
@@ -325,8 +333,7 @@ export async function watchPullRequest(
       for (const [selector, run] of pageBest) {
         const current = selected.get(selector);
         const sameRun =
-          (!!current?.uuid && current.uuid === run.uuid) ||
-          (current?.build !== undefined && current.build === run.build);
+          (!!current?.uuid && current.uuid === run.uuid) || current?.build === run.build;
         if (!current || sameRun || isNewer(run, current)) selected.set(selector, run);
       }
       const next = payload["next"];
@@ -343,10 +350,10 @@ export async function watchPullRequest(
       ({ path, query } = nextPage(next));
     }
     for (const [selector, run] of selected) {
-      const label = `${run.build ?? run.uuid} ${run.state}${run.result ? `/${run.result}` : ""}`;
+      const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
       if (printedStates.get(selector) === label) continue;
       printedStates.set(selector, label);
-      progress(`build ${run.build ?? run.uuid} (${selector}): ${run.state}${run.result ? `/${run.result}` : ""}`);
+      progress(`build ${run.build} (${selector}): ${run.state}${run.result ? `/${run.result}` : ""}`);
     }
   }
 }
@@ -383,7 +390,9 @@ function classifyPipeline(
   sha: string,
   prId: number,
 ): "match" | "unidentified" | "ignore" {
-  if (text(target, "type") !== "pipeline_pullrequest_target") return "ignore";
+  const type = text(target, "type");
+  if (!type) throw incompleteEntry();
+  if (type !== "pipeline_pullrequest_target") return "ignore";
   const hash = nestedText(target, "commit", "hash").toLowerCase();
   if (hash && hash !== sha) return "ignore";
   const prRef = isObject(target["pullrequest"]) ? target["pullrequest"] : undefined;
@@ -394,14 +403,17 @@ function classifyPipeline(
 }
 
 function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline {
+  const createdOn = text(raw, "created_on");
+  const build = number(raw, "build_number");
+  if (build === undefined || Number.isNaN(Date.parse(createdOn))) throw incompleteEntry();
   return {
     selector: selectorOf(target),
-    build: number(raw, "build_number"),
+    build,
     uuid: text(raw, "uuid"),
     state: (nestedText(raw, "state", "name") || "unknown").toLowerCase(),
     result: nestedText(raw, "state", "result", "name").toLowerCase(),
     url: nestedText(raw, "links", "html", "href") || undefined,
-    createdOn: text(raw, "created_on"),
+    createdOn,
   };
 }
 
@@ -413,19 +425,26 @@ function pipelineIdentity(raw: JsonObject): string | undefined {
 }
 
 function selectorOf(target: JsonObject): string {
-  const selector = isObject(target["selector"]) ? target["selector"] : undefined;
-  if (!selector) return "default";
-  const type = text(selector, "type") || "custom";
+  const selector = target["selector"];
+  if (selector === undefined || selector === null) return "default";
+  if (!isObject(selector)) throw incompleteEntry();
+  const type = text(selector, "type");
   const pattern = text(selector, "pattern") || text(selector, "name");
-  return pattern ? `${type}:${pattern}` : type;
+  if (!type || !pattern) throw incompleteEntry();
+  return `${type}:${pattern}`;
+}
+
+function incompleteEntry(): AxiError {
+  return new AxiError("Bitbucket returned an incomplete pipeline entry", "API_ERROR", [
+    "The watch cannot confirm this commit's pipelines from an entry missing a target, selector or ordering field",
+  ]);
 }
 
 function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolean {
   const candidateTime = Date.parse(candidate.createdOn);
   const currentTime = Date.parse(current.createdOn);
-  if (!Number.isNaN(candidateTime) && !Number.isNaN(currentTime) && candidateTime !== currentTime)
-    return candidateTime > currentTime;
-  return (candidate.build ?? -1) > (current.build ?? -1);
+  if (candidateTime !== currentTime) return candidateTime > currentTime;
+  return candidate.build > current.build;
 }
 
 // Follows a pagination link without accepting one outside the Bitbucket API.

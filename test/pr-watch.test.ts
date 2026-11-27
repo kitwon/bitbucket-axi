@@ -167,7 +167,7 @@ describe("pr watch", () => {
         url: "https://bitbucket.org/acme/widgets/pipelines/results/115929",
       },
     ]);
-    expect(pipelineCalls).toBe(2);
+    expect(pipelineCalls).toBe(3);
     expect(sleeps).toEqual([10_000]);
     expect(progress.some((line) => line.includes(`resolved ${RAW} to ${FULL}`))).toBe(true);
     // The resolved head is cached: only one commit request despite two polls.
@@ -271,7 +271,7 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.result).toBe("pass");
     expect(outcome.output.reason).toBe("success");
-    expect(pipelineCalls).toBe(3);
+    expect(pipelineCalls).toBe(4);
     expect(outcome.output.pipelines).toMatchObject([
       { selector: "custom:deploy", build: 1602, state: "completed" },
       { selector: "default", build: 1603, state: "completed", result: "successful" },
@@ -347,7 +347,7 @@ describe("pr watch", () => {
     expect(outcome.output.result).toBe("pass");
     expect(outcome.output.reason).toBe("success");
     expect(outcome.output.unidentified_pipelines).toBeUndefined();
-    expect(pipelineCalls).toBe(2);
+    expect(pipelineCalls).toBe(3);
   });
 
   it("reports the new head's own result instead of the old head's pass", async () => {
@@ -406,7 +406,11 @@ describe("pr watch", () => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
       if (isPipelineRequest(url)) {
-        clock = 10_000;
+        if (url.searchParams.get("page") === "2") {
+          clock = 10_000;
+          return response(page([]));
+        }
+        clock = 9_000;
         return response(page([pipeline(2501, { prId: null })], next));
       }
       return undefined;
@@ -418,7 +422,6 @@ describe("pr watch", () => {
     expect(outcome.output.result).toBe("inconclusive");
     expect(outcome.output.reason).toBe("identity-unresolved");
     expect(outcome.output.unidentified_pipelines).toBe(1);
-    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("page=2"))).toHaveLength(0);
   });
 
   it("reports the fork source of a PR first observed closed", async () => {
@@ -481,7 +484,7 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.result).toBe("pass");
     expect(sleeps).toEqual([1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
-    expect(pipelineCalls).toBe(8);
+    expect(pipelineCalls).toBe(9);
   });
 
   it("follows a head change and ignores the previous head's result", async () => {
@@ -852,7 +855,7 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(0);
     expect(sleeps).toEqual([3_000]);
     expect(progress.some((line) => line.includes("rate limited"))).toBe(true);
-    expect(pipelineCalls).toBe(2);
+    expect(pipelineCalls).toBe(3);
   });
 
   it("stops without a verdict when rate limiting outlasts the deadline", async () => {
@@ -979,7 +982,60 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 3001 }]);
     expect(
       fetchMock.mock.calls.filter(([input]) => isPipelineRequest(new URL(String(input)))),
-    ).toHaveLength(12);
+    ).toHaveLength(24);
+  });
+
+  it("detects a rerun that appears ahead of the page just read", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    let scans = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response(page([]));
+        scans++;
+        return response(
+          scans === 1
+            ? page([pipeline(3401)], next)
+            : page(
+                [
+                  pipeline(3402, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" }),
+                  pipeline(3401),
+                ],
+                next,
+              ),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 3402, result: "failed" }]);
+  });
+
+  it("does not confirm a verdict with a response that arrives after the deadline", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        if (prCalls === 2) clock = 60_000;
+        return response(prPayload());
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(3501)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
   });
 
   it("rejects a pipeline page without a value list instead of passing", async () => {
@@ -1038,6 +1094,25 @@ describe("pr watch", () => {
         if (isPrRequest(url)) return response(prPayload());
         if (url.pathname.includes("/commit/")) return response({ hash: FULL });
         if (isPipelineRequest(url)) return response(page([pipeline(3301), entry]));
+        return undefined;
+      });
+
+      await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline entry");
+    }
+  });
+
+  it("rejects a matching run whose consumed fields are incomplete", async () => {
+    const incomplete = [
+      pipeline(3601, { type: "" }),
+      pipeline(3601, { createdOn: "" }),
+      pipeline(3601, { selector: { type: "", pattern: "deploy" } }),
+      pipeline(3601, { selector: { type: "custom" } }),
+    ];
+    for (const entry of incomplete) {
+      serve((url) => {
+        if (isPrRequest(url)) return response(prPayload());
+        if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+        if (isPipelineRequest(url)) return response(page([entry]));
         return undefined;
       });
 
