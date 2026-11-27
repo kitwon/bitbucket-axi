@@ -424,6 +424,27 @@ describe("pr watch", () => {
     expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
+  it("refuses a pagination link that resolves outside the pipeline list", async () => {
+    const requested: string[] = [];
+    serve((url) => {
+      requested.push(url.href);
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(
+          page([pipeline(2601)], "https://api.bitbucket.org/2.0/http:evil.com/"),
+        );
+      return undefined;
+    });
+
+    await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow(
+      "Bitbucket returned a pagination link outside this pipeline list",
+    );
+    expect(requested.map((href) => new URL(href).origin)).toEqual(
+      requested.map(() => "https://api.bitbucket.org"),
+    );
+  });
+
   it("reports the fork source of a PR first observed closed", async () => {
     serve((url) =>
       isPrRequest(url)

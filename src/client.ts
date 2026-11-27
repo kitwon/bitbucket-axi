@@ -108,6 +108,11 @@ async function openRequest(
 
   const normalized = normalizePath(path);
   const url = new URL(normalized, API_ROOT);
+  if (url.origin !== "https://api.bitbucket.org") {
+    throw new AxiError("API requests must stay on https://api.bitbucket.org", "VALIDATION_ERROR", [
+      "Use a path such as `/repositories/{workspace}/{repo}`",
+    ]);
+  }
   for (const [key, value] of Object.entries(options.query ?? {})) {
     if (value !== undefined) url.searchParams.set(key, String(value));
   }

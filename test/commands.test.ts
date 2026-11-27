@@ -271,6 +271,13 @@ describe("Bitbucket commands", () => {
     expect(String(url)).toBe("https://api.bitbucket.org/2.0/repositories/acme/widgets");
   });
 
+  it("refuses an API path that would leave api.bitbucket.org", async () => {
+    await expect(apiCommand(["/http:evil.com/"], ctx)).rejects.toThrow(
+      "API requests must stay on https://api.bitbucket.org",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("sends PR description updates as PUT JSON with the stored API credential", async () => {
     fetchMock
       .mockResolvedValueOnce(response({ id: 42, description: "Updated safely" }))

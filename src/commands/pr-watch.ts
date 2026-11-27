@@ -378,6 +378,7 @@ export async function watchPullRequest(
       }
     };
     let path = `${repoPath(repo)}/pipelines`;
+    const listPath = path;
     let query: Record<string, string | number | undefined> | undefined = {
       pagelen: PAGE_SIZE,
       sort: "-created_on",
@@ -433,7 +434,7 @@ export async function watchPullRequest(
         ]);
       }
       followed.add(next);
-      ({ path, query } = nextPage(next));
+      ({ path, query } = nextPage(next, listPath));
     }
     for (const selector of gapsBeforeScan)
       if (scanCandidates.has(selector) && selected.has(selector)) exclusionGaps.delete(selector);
@@ -564,22 +565,26 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
   return merged.uuid ? merged : { ...merged, uuid: current.uuid || run.uuid };
 }
 
-// Follows a pagination link without accepting one outside the Bitbucket API.
-function nextPage(next: string): { path: string; query: Record<string, string> } {
+// Follows a pagination link only when it stays on this pipeline list.
+function nextPage(next: string, listPath: string): { path: string; query: Record<string, string> } {
   let url: URL;
   try {
     url = new URL(next);
   } catch {
     throw new AxiError("Bitbucket returned an invalid pagination link", "API_ERROR");
   }
-  if (url.hostname !== "api.bitbucket.org") {
-    throw new AxiError("Bitbucket returned a pagination link outside its API", "API_ERROR", [
-      "The watch only follows api.bitbucket.org pages",
+  if (
+    url.protocol !== "https:" ||
+    url.hostname !== "api.bitbucket.org" ||
+    url.pathname !== `/2.0/${listPath}`
+  ) {
+    throw new AxiError("Bitbucket returned a pagination link outside this pipeline list", "API_ERROR", [
+      "The watch only follows its own api.bitbucket.org pipeline pages",
     ]);
   }
   const query: Record<string, string> = {};
   for (const [key, value] of url.searchParams) query[key] = value;
-  return { path: url.pathname.replace(/^\/+/, "").replace(/^2\.0\//, ""), query };
+  return { path: listPath, query };
 }
 
 function repoApiPath(fullName: string): string {
