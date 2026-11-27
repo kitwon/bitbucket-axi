@@ -1403,7 +1403,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("failed");
   });
 
-  it("keeps a newer failure when an older success repeats the same build", async () => {
+  it("stays inconclusive when a stale success repeats the failed build", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1421,8 +1421,30 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(1);
-    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("stays inconclusive when a later success repeats a failed build", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          pipelineCalls === 1
+            ? page([pipeline(4651, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" })])
+            : page([pipeline(4651, { result: "SUCCESSFUL", createdOn: "2026-01-01T11:00:00Z" })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
   });
 
   it("keeps a later terminal result for the same build when the timestamp does not move", async () => {
@@ -1476,7 +1498,7 @@ describe("pr watch", () => {
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
       if (isPipelineRequest(url)) {
         pipelineCalls++;
-        const snapshot = pipeline(4901, {
+        const snapshot = pipeline(4651, {
           createdOn: at,
           ...(pipelineCalls === 1 ? { result: "FAILED" } : {}),
         });
@@ -1489,7 +1511,7 @@ describe("pr watch", () => {
 
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.reason).toBe("conflicting");
-    expect(outcome.output.pipelines).toMatchObject([{ build: 4901, result: "failed" }]);
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4651, result: "failed" }]);
   });
 
   it("stays inconclusive when one page repeats a build with another result", async () => {
@@ -1509,6 +1531,46 @@ describe("pr watch", () => {
 
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("does not select a run a later entry of the same page excludes", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        return response(page([pipeline(5301), pipeline(5301, { prId: 43 })]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("does not reinstate an excluded run from a later matching snapshot", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          pipelineCalls === 1
+            ? page([pipeline(5401), pipeline(5401, { prId: 43 })])
+            : page([pipeline(5401)]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.output.pipelines).toEqual([]);
   });
 
   it("resolves an abbreviated head in the fork source repository", async () => {

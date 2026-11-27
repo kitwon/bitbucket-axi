@@ -92,6 +92,7 @@ export async function watchPullRequest(
   let prState = "";
   let prUrl = "";
   const unidentified = new Map<string, Set<string>>();
+  const excluded = new Set<string>();
   let unkeyedUnidentified = false;
   let scanned = false;
   let polls = 0;
@@ -236,6 +237,7 @@ export async function watchPullRequest(
       fullHead = "";
       selected.clear();
       unidentified.clear();
+      excluded.clear();
       unkeyedUnidentified = false;
       scanned = false;
       printedStates.clear();
@@ -373,6 +375,10 @@ export async function watchPullRequest(
         const target = value["target"];
         const keys = identityKeys(raw);
         const classification = classifyPipeline(target, sha, prId);
+        if (keys.some((key) => excluded.has(key))) {
+          forgetUnidentified(keys);
+          continue;
+        }
         if (classification === "unidentified") {
           if (keys.length === 0) unkeyedUnidentified = true;
           else rememberUnidentified(keys);
@@ -380,12 +386,15 @@ export async function watchPullRequest(
         }
         forgetUnidentified(keys);
         if (classification === "ignore") {
+          for (const key of keys) excluded.add(key);
           const uuid = text(raw, "uuid");
           const build = number(raw, "build_number");
-          for (const [selector, current] of selected) {
-            if ((!!uuid && current.uuid === uuid) || (build !== undefined && current.build === build)) {
-              selected.delete(selector);
-              printedStates.delete(selector);
+          for (const map of [selected, pageBest]) {
+            for (const [selector, current] of map) {
+              if ((!!uuid && current.uuid === uuid) || (build !== undefined && current.build === build)) {
+                map.delete(selector);
+                printedStates.delete(selector);
+              }
             }
           }
           continue;
@@ -511,7 +520,7 @@ function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolea
 
 // Reconciles two observations of the same selector's run. created_on is the
 // run's creation time, not the time of the observed state, so terminal
-// snapshots of one build that disagree cannot be ordered and stay inconclusive.
+// snapshots of one build that disagree stay inconclusive.
 function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline): SelectedPipeline {
   if (!current) return run;
   const sameRun = (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
@@ -520,9 +529,6 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
   if (current.state !== "completed" && run.state === "completed") return run;
   if (!run.result) return current;
   if (!current.result) return run;
-  const delta = Date.parse(run.createdOn) - Date.parse(current.createdOn);
-  if (delta > 0) return run;
-  if (delta < 0) return current;
   if (run.conflict || current.conflict || run.result !== current.result) {
     return { ...current, conflict: true };
   }
