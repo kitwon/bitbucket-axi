@@ -94,10 +94,10 @@ export async function watchPullRequest(
   let prUrl = "";
   const unidentified = new Map<string, Set<string>>();
   const excluded = new Set<string>();
-  // Identities of runs verified against this head. A partial duplicate of a
-  // run a newer run has superseded still belongs to a known run, so it must not
-  // become an unattributable target. Membership never makes a run selectable.
-  const knownIdentities = new Set<string>();
+  // Identities verified against this head, kept as connected groups so an alias
+  // learned later still excludes the whole run. Identity only: a retained
+  // identity never makes a run selectable by itself.
+  const knownGroups = new Map<string, Set<string>>();
   // A selector whose selected run was excluded loses its candidate until a
   // fresh scan lists a qualifying run for it again; until then no verdict.
   const exclusionGaps = new Set<string>();
@@ -128,6 +128,20 @@ export async function watchPullRequest(
       }
     }
     return aliases;
+  };
+
+  const knownGroup = (keys: string[]): string[] => {
+    const group = new Set<string>();
+    for (const key of keys) {
+      const existing = knownGroups.get(key);
+      if (existing) for (const alias of existing) group.add(alias);
+    }
+    return [...group];
+  };
+
+  const linkKnown = (keys: string[]): void => {
+    const group = new Set([...keys, ...knownGroup(keys)]);
+    for (const alias of group) knownGroups.set(alias, group);
   };
 
   const unidentifiedRuns = (): number => new Set(unidentified.values()).size;
@@ -255,7 +269,7 @@ export async function watchPullRequest(
       selected.clear();
       unidentified.clear();
       excluded.clear();
-      knownIdentities.clear();
+      knownGroups.clear();
       exclusionGaps.clear();
       unkeyedUnidentified = false;
       scanned = false;
@@ -388,13 +402,14 @@ export async function watchPullRequest(
       return undefined;
     };
     const excludeRun = (keys: string[], page: Map<string, SelectedPipeline>): void => {
-      for (const key of keys) excluded.add(key);
+      const identity = [...new Set([...keys, ...knownGroup(keys), ...takeUnidentified(keys)])];
+      for (const key of identity) excluded.add(key);
       for (const [selector, candidate] of scanCandidates) {
-        if (matchesKeys(candidate, keys)) scanCandidates.delete(selector);
+        if (matchesKeys(candidate, identity)) scanCandidates.delete(selector);
       }
       for (const map of [selected, page]) {
         for (const [selector, current] of map) {
-          if (!matchesKeys(current, keys)) continue;
+          if (!matchesKeys(current, identity)) continue;
           const known = identityKeysOf(current);
           for (const key of known) excluded.add(key);
           map.delete(selector);
@@ -427,18 +442,21 @@ export async function watchPullRequest(
         const keys = identityKeys(raw);
         const known = knownRun(keys, pageBest);
         const classification = classifyPipeline(target, sha, prId);
-        const identity = [...new Set([...keys, ...(known ? identityKeysOf(known) : [])])];
+        const identity = [
+          ...new Set([...keys, ...(known ? identityKeysOf(known) : []), ...knownGroup(keys)]),
+        ];
         if (identity.some((key) => excluded.has(key))) {
-          excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
+          excludeRun(identity, pageBest);
           continue;
         }
         if (classification === "ignore") {
-          excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
+          excludeRun(identity, pageBest);
           continue;
         }
         if (classification === "unidentified" && !known) {
           if (keys.length === 0) unkeyedUnidentified = true;
-          else if (!keys.some((key) => knownIdentities.has(key))) rememberUnidentified(keys);
+          else if (knownGroup(keys).length > 0) linkKnown([...keys, ...takeUnidentified(keys)]);
+          else rememberUnidentified(keys);
           continue;
         }
         const resolved = takeUnidentified(identity);
@@ -446,7 +464,7 @@ export async function watchPullRequest(
           ...selectedPipeline(raw, target, known),
           aliases: [...new Set([...identity, ...resolved])],
         };
-        for (const key of identityKeysOf(run)) knownIdentities.add(key);
+        linkKnown(identityKeysOf(run));
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
@@ -533,15 +551,19 @@ function selectedPipeline(
   target: JsonObject,
   known?: SelectedPipeline,
 ): SelectedPipeline {
-  const createdOn = text(raw, "created_on") || known?.createdOn;
+  const observedOn = text(raw, "created_on");
+  const createdOn =
+    observedOn && !Number.isNaN(Date.parse(observedOn)) ? observedOn : known?.createdOn;
   const build = number(raw, "build_number") ?? known?.build;
   if (build === undefined || !createdOn || Number.isNaN(Date.parse(createdOn)))
     throw incompleteEntry();
+  const observedState = (nestedText(raw, "state", "name") || "").toLowerCase();
   return {
     selector: selectorOf(target, known),
     build,
     uuid: text(raw, "uuid") || known?.uuid || "",
-    state: (nestedText(raw, "state", "name") || known?.state || "unknown").toLowerCase(),
+    state:
+      observedState && observedState !== "unknown" ? observedState : (known?.state ?? "unknown"),
     result: nestedText(raw, "state", "result", "name").toLowerCase() || known?.result || "",
     url: nestedText(raw, "links", "html", "href") || known?.url,
     createdOn,

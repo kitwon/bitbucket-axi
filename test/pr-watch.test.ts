@@ -1951,6 +1951,76 @@ describe("pr watch", () => {
     expect(outcome.output.unidentified_pipelines).toBeUndefined();
   });
 
+  it("excludes the whole verified identity group when a later alias belongs to another PR", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const buildOnly = (build: number, extra: Record<string, unknown> = {}) => {
+          const raw: Record<string, unknown> = pipeline(build, extra);
+          delete raw["uuid"];
+          return raw;
+        };
+        const deploy = pipeline(8009, {
+          createdOn: "2026-01-01T09:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+          state: pipelineCalls >= 6 ? "COMPLETED" : "IN_PROGRESS",
+        });
+        if (pipelineCalls === 1)
+          return response(page([buildOnly(8001), pipeline(8002), deploy]));
+        if (pipelineCalls === 2) {
+          const link: Record<string, unknown> = pipeline(8001, { prId: null });
+          link["uuid"] = "{uuid-8001-alias}";
+          return response(page([link, pipeline(8002), deploy]));
+        }
+        if (pipelineCalls === 3) {
+          const otherPr: Record<string, unknown> = pipeline(8001, { prId: 43 });
+          otherPr["uuid"] = "{uuid-8001-alias}";
+          delete otherPr["build_number"];
+          return response(page([otherPr, pipeline(8002), deploy]));
+        }
+        if (pipelineCalls === 4)
+          return response(page([buildOnly(8002, { prId: 43 }), deploy]));
+        if (pipelineCalls === 5) return response(page([buildOnly(8001), deploy]));
+        return response(page([buildOnly(8001), deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([{ selector: "custom:deploy", build: 8009 }]);
+  });
+
+  it("keeps the known timestamp when a duplicate reports an unparseable one", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([pipeline(8101)]));
+        const duplicate: Record<string, unknown> = pipeline(8101);
+        duplicate["created_on"] = "not-a-date";
+        delete duplicate["build_number"];
+        return response(page([duplicate]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "default", build: 8101, state: "completed", result: "successful" },
+    ]);
+  });
+
   it("does not let API redirects carry credentials off api.bitbucket.org", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
