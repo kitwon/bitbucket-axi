@@ -1729,6 +1729,35 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toEqual([]);
   });
 
+  it("keeps aliases that arrive with a losing same-run snapshot", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const keyless: Record<string, unknown> = pipeline(7101);
+        delete keyless["uuid"];
+        const active: Record<string, unknown> = pipeline(7101, { state: "IN_PROGRESS" });
+        delete active["uuid"];
+        const aliasOnly: Record<string, unknown> = pipeline(7101, { prId: 43 });
+        delete aliasOnly["build_number"];
+        if (pipelineCalls === 1) return response(page([keyless]));
+        if (pipelineCalls === 2) return response(page([pipeline(7101, { prId: null })]));
+        if (pipelineCalls === 3) return response(page([active]));
+        if (pipelineCalls === 4) return response(page([aliasOnly]));
+        return response(page([]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
   it("does not let a stale page replace a completed run with an active one", async () => {
     let pipelineCalls = 0;
     serve((url) => {

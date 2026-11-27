@@ -574,8 +574,8 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
   })();
   return {
     ...merged,
-    uuid: merged.uuid || current.uuid,
-    aliases: [...new Set([...current.aliases, ...merged.aliases])],
+    uuid: merged.uuid || current.uuid || run.uuid,
+    aliases: [...new Set([...current.aliases, ...run.aliases])],
   };
 }
 
