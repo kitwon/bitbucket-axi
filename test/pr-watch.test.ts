@@ -374,7 +374,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("failed");
     expect(outcome.output.source).toMatchObject({ commit: FULL_B });
     expect(outcome.output.pipelines).toMatchObject([{ build: 2302, result: "failed" }]);
-    expect(prCalls).toBe(5);
+    expect(prCalls).toBe(6);
   });
 
   it("returns the verdict established on the head that then closed", async () => {
@@ -395,7 +395,7 @@ describe("pr watch", () => {
     expect(outcome.output.result).toBe("pass");
     expect(outcome.output.reason).toBe("success");
     expect(outcome.output.pull_request).toMatchObject({ state: "merged" });
-    expect(prCalls).toBe(2);
+    expect(prCalls).toBe(3);
   });
 
   it("reports an unidentified target as inconclusive when pagination stalls at the deadline", async () => {
@@ -1115,6 +1115,89 @@ describe("pr watch", () => {
           return response(page([keyless]));
         }
         return response(page([pipeline(3701)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+  });
+
+  it("resumes polling when the PR reopens during the confirmation scan", async () => {
+    const prStates = ["OPEN", "CLOSED", "OPEN"];
+    let scans = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        const state = prStates.shift() ?? "OPEN";
+        return response(prPayload({ state }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        scans++;
+        return response(
+          scans <= 2
+            ? page([pipeline(4001)])
+            : page([
+                pipeline(4002, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" }),
+                pipeline(4001),
+              ]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4002, result: "failed" }]);
+  });
+
+  it("resumes polling when a closed PR reopens while its verdict is rescanned", async () => {
+    const prStates = ["OPEN", "CLOSED", "OPEN", "CLOSED", "CLOSED", "OPEN"];
+    let scans = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        const state = prStates.shift() ?? "OPEN";
+        return response(prPayload({ state }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        scans++;
+        return response(
+          scans <= 3
+            ? page([pipeline(4101)])
+            : page([
+                pipeline(4102, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" }),
+                pipeline(4101),
+              ]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4102, result: "failed" }]);
+  });
+
+  it("clears an unidentified run when a later poll identifies it by build only", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1)
+          return response(page([pipeline(4201, { prId: null, state: "IN_PROGRESS" })]));
+        const keyless: Record<string, unknown> = pipeline(4201);
+        delete keyless["uuid"];
+        return response(page([keyless]));
       }
       return undefined;
     });
