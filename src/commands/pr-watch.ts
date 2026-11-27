@@ -39,6 +39,7 @@ type WatchReason =
   | "pending"
   | "no-matching-pipeline"
   | "identity-unresolved"
+  | "unconfirmed"
   | "pr-closed"
   | "rate-limited"
   | "interrupted";
@@ -91,8 +92,14 @@ export async function watchPullRequest(
   let headBranch = "";
   let prState = "";
   let prUrl = "";
-  const unidentified = new Map<string, SelectedPipeline>();
+  const unidentified = new Set<string>();
+  let unkeyedUnidentified = false;
+  let scanned = false;
   let polls = 0;
+
+  // Only a conclusive response for the same run, or a new head, can resolve an
+  // unidentified target; a run without a reliable key never can.
+  const unresolvedIdentity = (): boolean => unidentified.size > 0 || unkeyedUnidentified;
 
   // Keeps requests inside the watch deadline (except a --timeout 0 round,
   // which gets one bounded request budget instead of waiting).
@@ -133,13 +140,15 @@ export async function watchPullRequest(
   const deadlineReason = (): WatchReason => {
     const runs = [...selected.values()];
     if (runs.some((run) => run.state !== "completed")) return "pending";
-    if (unidentified.size > 0) return "identity-unresolved";
-    return runs.length === 0 ? "no-matching-pipeline" : "pending";
+    if (unresolvedIdentity()) return "identity-unresolved";
+    if (!scanned) return "unconfirmed";
+    return runs.length === 0 ? "no-matching-pipeline" : "unconfirmed";
   };
 
   const finish = (reason: WatchReason): WatchOutcome => {
     const kind = kindFor(reason);
     const help = helpFor(reason, ctx);
+    const unidentifiedCount = unidentified.size + (unkeyedUnidentified ? 1 : 0);
     const pipelines = [...selected.values()]
       .sort((a, b) => a.selector.localeCompare(b.selector))
       .map((run) => compact({
@@ -164,7 +173,7 @@ export async function watchPullRequest(
       result: kind,
       reason,
       pipelines,
-      ...(unidentified.size > 0 ? { unidentified_pipelines: unidentified.size } : {}),
+      ...(unidentifiedCount > 0 ? { unidentified_pipelines: unidentifiedCount } : {}),
       ...(help.length ? { help } : {}),
     };
     return { output, exitCode: exitCodeFor(reason, kind) };
@@ -174,9 +183,9 @@ export async function watchPullRequest(
     const runs = [...selected.values()];
     if (runs.some((run) => run.state !== "completed"))
       return { reason: "pending", terminal: false };
-    // An unresolved target newer than the run selected for its selector could
-    // replace that run, so no verdict taken from the selection is final.
-    if (unidentified.size > 0) return { reason: "identity-unresolved", terminal: false };
+    // An unresolved target could belong to any selector, so no verdict taken
+    // from the current selection is final.
+    if (unresolvedIdentity()) return { reason: "identity-unresolved", terminal: false };
     const results = runs.map((run) => run.result);
     if (results.includes("failed")) return { reason: "failed", terminal: true };
     if (results.includes("error")) return { reason: "error", terminal: true };
@@ -205,6 +214,8 @@ export async function watchPullRequest(
       fullHead = "";
       selected.clear();
       unidentified.clear();
+      unkeyedUnidentified = false;
+      scanned = false;
       printedStates.clear();
       progress(`head ${raw}${nestedText(pr, "source", "branch", "name") ? ` on ${nestedText(pr, "source", "branch", "name")}` : ""}`);
     }
@@ -233,6 +244,7 @@ export async function watchPullRequest(
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
       await listPipelines(request, ctx, id, fullHead);
+      scanned = true;
 
       const evaluation = evaluate();
       if (evaluation.terminal) {
@@ -281,36 +293,31 @@ export async function watchPullRequest(
     };
     for (let page = 1; ; page++) {
       const payload = object(await doRequest(path, query));
-      const scanned = new Map<string, SelectedPipeline>();
+      const pageBest = new Map<string, SelectedPipeline>();
       for (const value of jsonArray(payload["values"])) {
         const raw = object(value);
         const identity = pipelineIdentity(raw);
         const classification = classifyPipeline(raw, sha, prId);
-        const run = selectedPipeline(raw);
         if (classification === "ignore") {
-          unidentified.delete(identity);
+          if (identity) unidentified.delete(identity);
           continue;
         }
         if (classification === "unidentified") {
-          unidentified.set(identity, run);
+          if (identity) unidentified.add(identity);
+          else unkeyedUnidentified = true;
           continue;
         }
-        unidentified.delete(identity);
-        const best = scanned.get(run.selector);
-        if (!best || isNewer(run, best)) scanned.set(run.selector, run);
+        if (identity) unidentified.delete(identity);
+        const run = selectedPipeline(raw);
+        const best = pageBest.get(run.selector);
+        if (!best || isNewer(run, best)) pageBest.set(run.selector, run);
       }
-      for (const [selector, run] of scanned) {
+      for (const [selector, run] of pageBest) {
         const current = selected.get(selector);
         const sameRun =
           (!!current?.uuid && current.uuid === run.uuid) ||
           (current?.build !== undefined && current.build === run.build);
         if (!current || sameRun || isNewer(run, current)) selected.set(selector, run);
-      }
-      // A newer selected run for the same selector supersedes an unidentified
-      // one, so it can no longer change the selection.
-      for (const [identity, run] of unidentified) {
-        const current = selected.get(run.selector);
-        if (current && !isNewer(run, current)) unidentified.delete(identity);
       }
       const next = text(payload, "next");
       if (!next) break;
@@ -388,11 +395,11 @@ function selectedPipeline(raw: JsonObject): SelectedPipeline {
   };
 }
 
-function pipelineIdentity(raw: JsonObject): string {
+function pipelineIdentity(raw: JsonObject): string | undefined {
   const uuid = text(raw, "uuid");
   if (uuid) return uuid;
   const build = number(raw, "build_number");
-  return build === undefined ? "unknown" : `build-${build}`;
+  return build === undefined ? undefined : `build-${build}`;
 }
 
 function selectorOf(target: JsonObject | undefined): string {
@@ -460,7 +467,8 @@ function kindFor(reason: WatchReason): ResultKind {
     reason === "unknown"
   )
     return "fail";
-  if (reason === "identity-unresolved" || reason === "pr-closed") return "inconclusive";
+  if (reason === "identity-unresolved" || reason === "unconfirmed" || reason === "pr-closed")
+    return "inconclusive";
   return "pending";
 }
 
@@ -497,6 +505,11 @@ function helpFor(reason: WatchReason, ctx: RepoContext): string[] {
     ];
   if (reason === "pr-closed")
     return ["The pull request left open state before a terminal pipeline result was confirmed"];
+  if (reason === "unconfirmed")
+    return [
+      "The deadline arrived before this head's pipelines were fully listed or its result rechecked",
+      "Rerun with a larger --timeout to keep watching",
+    ];
   if (reason === "rate-limited")
     return ["Bitbucket rate limiting prevented a result before the watch deadline", "Retry after the limit clears"];
   if (reason === "interrupted")

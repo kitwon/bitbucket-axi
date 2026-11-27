@@ -364,9 +364,9 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 0 });
 
-    expect(outcome.exitCode).toBe(8);
-    expect(outcome.output.result).toBe("pending");
-    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
     expect(outcome.output.source).toMatchObject({ commit: RAW_B });
     expect(outcome.output.pipelines).toEqual([]);
     expect(prCalls).toBe(2);
@@ -606,7 +606,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("pr-closed");
   });
 
-  it("lets a newer matching run settle an older unidentified run", async () => {
+  it("keeps an older unidentified target inconclusive next to a newer matching run", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
@@ -618,13 +618,71 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 15 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.result).toBe("pass");
-    expect(outcome.output.reason).toBe("success");
-    expect(outcome.output.pipelines).toMatchObject([{ selector: "default", build: 2702 }]);
-    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
+  });
+
+  it("keeps an unidentified target without a run key inconclusive", async () => {
+    let pipelineCalls = 0;
+    const anonymous = { ...pipeline(2801, { prId: null }), uuid: undefined, build_number: undefined };
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(page(pipelineCalls === 1 ? [anonymous] : [pipeline(2802)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 15 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
+  });
+
+  it("does not claim no matching pipeline when the first poll never lists pipelines", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) {
+        clock = 10_000;
+        return response(prPayload());
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 10 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("does not report a pending run when a found pass is never rechecked", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        if (prCalls === 1) return response(prPayload());
+        clock = 60_000;
+        return undefined;
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(2901)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
   });
 
   it("requires every selected selector to finish before passing", async () => {
