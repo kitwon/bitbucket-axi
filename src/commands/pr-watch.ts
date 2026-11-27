@@ -360,9 +360,12 @@ export async function watchPullRequest(
     // newest run seen per selector for this head, so a transient omission or a
     // stale page cannot hide a failing run and turn a pass into a false one.
     const gapsBeforeScan = new Set(exclusionGaps);
-    const observed = new Set<string>();
+    const scanCandidates = new Map<string, SelectedPipeline>();
     const excludeRun = (keys: string[], page: Map<string, SelectedPipeline>): void => {
       for (const key of keys) excluded.add(key);
+      for (const [selector, candidate] of scanCandidates) {
+        if (keys.some((key) => identityKeysOf(candidate).includes(key))) scanCandidates.delete(selector);
+      }
       for (const map of [selected, page]) {
         for (const [selector, current] of map) {
           const known = identityKeysOf(current);
@@ -412,12 +415,12 @@ export async function watchPullRequest(
           continue;
         }
         const run = selectedPipeline(raw, target);
-        observed.add(run.selector);
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
         if (identityKeysOf(run).some((key) => excluded.has(key))) continue;
         selected.set(selector, mergeRun(selected.get(selector), run));
+        scanCandidates.set(selector, run);
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -433,7 +436,7 @@ export async function watchPullRequest(
       ({ path, query } = nextPage(next));
     }
     for (const selector of gapsBeforeScan)
-      if (observed.has(selector) && selected.has(selector)) exclusionGaps.delete(selector);
+      if (scanCandidates.has(selector) && selected.has(selector)) exclusionGaps.delete(selector);
     for (const [selector, run] of selected) {
       const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
       if (printedStates.get(selector) === label) continue;
@@ -547,15 +550,18 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
   if (!current) return run;
   const sameRun = (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
   if (!sameRun) return isNewer(run, current) ? run : current;
-  if (current.state === "completed" && run.state !== "completed") return current;
-  if (run.state !== "completed") return run;
-  if (current.state !== "completed") return run;
-  if (!run.result) return current;
-  if (!current.result) return run;
-  if (run.conflict || current.conflict || run.result !== current.result) {
-    return { ...current, conflict: true };
-  }
-  return run;
+  const merged = ((): SelectedPipeline => {
+    if (current.state === "completed" && run.state !== "completed") return current;
+    if (run.state !== "completed") return run;
+    if (current.state !== "completed") return run;
+    if (!run.result) return current;
+    if (!current.result) return run;
+    if (run.conflict || current.conflict || run.result !== current.result) {
+      return { ...current, conflict: true };
+    }
+    return run;
+  })();
+  return merged.uuid ? merged : { ...merged, uuid: current.uuid || run.uuid };
 }
 
 // Follows a pagination link without accepting one outside the Bitbucket API.

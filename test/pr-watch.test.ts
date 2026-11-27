@@ -1561,6 +1561,75 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 6301, result: "failed" }]);
   });
 
+  it("keeps a gap when only an excluded candidate hides the retained run", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(6702, {
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        const retained = pipeline(6701, { createdOn: "2026-01-01T10:00:00Z" });
+        const hiding = (build: number, hour: string) => [
+          pipeline(build, { createdOn: `2026-01-01T${hour}:00:00Z` }),
+          pipeline(build, { prId: 43, createdOn: `2026-01-01T${hour}:00:00Z` }),
+        ];
+        if (pipelineCalls === 1) return response(page([deploy, retained]));
+        if (pipelineCalls === 2) return response(page([retained, ...hiding(6703, "11")]));
+        if (pipelineCalls === 3) return response(page([retained, ...hiding(6705, "13")]));
+        return response(page(hiding(6705, "13")));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 6702 },
+      { selector: "default", build: 6701 },
+    ]);
+  });
+
+  it("keeps a run's uuid when a later snapshot omits it", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(6802, {
+          state: pipelineCalls < 4 ? "IN_PROGRESS" : "COMPLETED",
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        const keyless: Record<string, unknown> = pipeline(6801);
+        delete keyless["uuid"];
+        const aliasOnly: Record<string, unknown> = pipeline(6801, { prId: 43 });
+        delete aliasOnly["build_number"];
+        if (pipelineCalls === 1) return response(page([pipeline(6801), deploy]));
+        if (pipelineCalls === 2) return response(page([keyless, deploy]));
+        if (pipelineCalls === 3) return response(page([keyless, deploy, aliasOnly]));
+        return response(page([keyless, deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 6802 },
+    ]);
+  });
+
   it("updates a nonterminal run's state while keeping a completed run completed", async () => {
     let pipelineCalls = 0;
     serve((url) => {
