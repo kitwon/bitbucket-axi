@@ -327,6 +327,23 @@ describe("pr watch", () => {
     expect(outcome.output.pull_request).toMatchObject({ state: "merged" });
   });
 
+  it("rejects a pull request state it cannot interpret instead of reporting it closed", async () => {
+    const unreadable = [
+      prPayload({ state: "PENDING" }),
+      { ...prPayload(), state: undefined },
+    ];
+    for (const pr of unreadable) {
+      serve((url) => {
+        if (isPrRequest(url)) return response(pr);
+        if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+        if (isPipelineRequest(url)) return response(page([pipeline(1851)]));
+        return undefined;
+      });
+
+      await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pull request");
+    }
+  });
+
   it("drops an unidentified run once a later poll reports its matching PR id", async () => {
     let pipelineCalls = 0;
     serve((url) => {
@@ -1148,7 +1165,7 @@ describe("pr watch", () => {
   });
 
   it("resumes polling when the PR reopens during the confirmation scan", async () => {
-    const prStates = ["OPEN", "CLOSED", "OPEN"];
+    const prStates = ["OPEN", "DECLINED", "OPEN"];
     let scans = 0;
     serve((url) => {
       if (isPrRequest(url)) {
@@ -1178,7 +1195,7 @@ describe("pr watch", () => {
   });
 
   it("resumes polling when a closed PR reopens while its verdict is rescanned", async () => {
-    const prStates = ["OPEN", "CLOSED", "OPEN", "CLOSED", "CLOSED", "OPEN"];
+    const prStates = ["OPEN", "DECLINED", "OPEN", "DECLINED", "DECLINED", "OPEN"];
     let scans = 0;
     serve((url) => {
       if (isPrRequest(url)) {

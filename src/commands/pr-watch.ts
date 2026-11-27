@@ -11,6 +11,7 @@ import { compact, nestedText, number, object, repoHint, repoPath, text } from ".
 
 const PAGE_SIZE = 100;
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
+const PR_STATES = new Set(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]);
 
 export interface WatchOptions {
   intervalSeconds: number;
@@ -254,7 +255,12 @@ export async function watchPullRequest(
   // Applies one PR response: a changed head clears every run selected for the
   // previous head before anything reads the selection.
   const applyPr = (pr: JsonObject): string => {
-    const state = text(pr, "state").toUpperCase() || "UNKNOWN";
+    const state = text(pr, "state").toUpperCase();
+    if (!PR_STATES.has(state)) {
+      throw new AxiError("Bitbucket returned an incomplete pull request", "API_ERROR", [
+        "The pull request state cannot be read, so the watch cannot tell whether it is still open",
+      ]);
+    }
     const raw = nestedText(pr, "source", "commit", "hash").toLowerCase();
     if (!raw) {
       throw new AxiError("pull request has no source commit", "API_ERROR", [
