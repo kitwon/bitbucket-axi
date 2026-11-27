@@ -365,10 +365,12 @@ export async function watchPullRequest(
       for (const key of keys) excluded.add(key);
       for (const map of [selected, page]) {
         for (const [selector, current] of map) {
-          if (!keys.some((key) => identityKeysOf(current).includes(key))) continue;
+          const known = identityKeysOf(current);
+          if (!keys.some((key) => known.includes(key))) continue;
+          for (const key of known) excluded.add(key);
           map.delete(selector);
           printedStates.delete(selector);
-          if (map === selected) exclusionGaps.add(selector);
+          exclusionGaps.add(selector);
         }
       }
     };
@@ -431,7 +433,7 @@ export async function watchPullRequest(
       ({ path, query } = nextPage(next));
     }
     for (const selector of gapsBeforeScan)
-      if (observed.has(selector)) exclusionGaps.delete(selector);
+      if (observed.has(selector) && selected.has(selector)) exclusionGaps.delete(selector);
     for (const [selector, run] of selected) {
       const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
       if (printedStates.get(selector) === label) continue;

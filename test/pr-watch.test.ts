@@ -1442,6 +1442,101 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toEqual([]);
   });
 
+  it("keeps a gap when an excluded snapshot hides an older page candidate", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(6502, {
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        if (pipelineCalls === 1)
+          return response(page([
+            pipeline(6501, { createdOn: "2026-01-01T10:00:00Z" }),
+            deploy,
+          ]));
+        if (pipelineCalls === 2)
+          return response(page([
+            deploy,
+            pipeline(6503, { createdOn: "2026-01-01T11:00:00Z" }),
+            pipeline(6503, { prId: 43, createdOn: "2026-01-01T11:00:00Z" }),
+          ]));
+        return response(page([deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 6502 },
+      { selector: "default", build: 6501 },
+    ]);
+  });
+
+  it("keeps a selected run's evicted aliases excluded", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([pipeline(6401)]));
+        if (pipelineCalls === 2) {
+          const aliasOnly: Record<string, unknown> = pipeline(6401, { prId: 43 });
+          delete aliasOnly["build_number"];
+          return response(page([aliasOnly]));
+        }
+        const keyless: Record<string, unknown> = pipeline(6401);
+        delete keyless["uuid"];
+        return response(page([keyless]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("keeps a gap when the re-established candidate is excluded later in the scan", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(6602, {
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        if (pipelineCalls === 1) return response(page([deploy, pipeline(6601, { result: "FAILED" })]));
+        if (pipelineCalls === 2) return response(page([deploy, pipeline(6601, { prId: 43 })]));
+        return response(page([
+          deploy,
+          pipeline(6603, { createdOn: "2026-01-01T11:00:00Z" }),
+          pipeline(6603, { prId: 43, createdOn: "2026-01-01T11:00:00Z" }),
+        ]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([{ selector: "custom:deploy", build: 6602 }]);
+  });
+
   it("clears an exclusion gap when a fresh scan re-establishes a qualifying run", async () => {
     let pipelineCalls = 0;
     serve((url) => {
@@ -1655,8 +1750,9 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(8);
-    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
     expect(outcome.output.pipelines).toEqual([]);
   });
 
@@ -1678,8 +1774,9 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(8);
-    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
     expect(outcome.output.pipelines).toEqual([]);
   });
 
