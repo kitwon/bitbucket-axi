@@ -1376,9 +1376,119 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("does not pass when an excluded rerun drops the selector's older failure", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const failed = pipeline(6001, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" });
+        const selected = pipeline(6002, { createdOn: "2026-01-01T11:00:00Z" });
+        const deploy = pipeline(6003, {
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        if (pipelineCalls === 1) return response(page([deploy, selected, failed]));
+        if (pipelineCalls === 2)
+          return response(page([deploy, selected, pipeline(6002, { prId: 43 }), failed]));
+        return response(page([deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 6003 },
+      { selector: "default", build: 6001, result: "failed" },
+    ]);
+  });
+
+  it("propagates an excluded run's build number to its later keyless snapshot", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) {
+          const unidentified: Record<string, unknown> = pipeline(6101, { prId: 43 });
+          delete unidentified["build_number"];
+          return response(page([unidentified]));
+        }
+        if (pipelineCalls === 2) return response(page([pipeline(6101, { prId: 43 })]));
+        const keyless: Record<string, unknown> = pipeline(6101);
+        delete keyless["uuid"];
+        return response(page([keyless]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
     expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.result).toBe("pending");
     expect(outcome.output.reason).toBe("no-matching-pipeline");
     expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("clears an exclusion gap when a fresh scan re-establishes a qualifying run", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const failed = pipeline(6301, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" });
+        const selected = pipeline(6302, { createdOn: "2026-01-01T11:00:00Z" });
+        if (pipelineCalls === 1) return response(page([selected, failed]));
+        if (pipelineCalls === 2)
+          return response(page([selected, pipeline(6302, { prId: 43 }), failed]));
+        return response(page([failed]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 6301, result: "failed" }]);
+  });
+
+  it("updates a nonterminal run's state while keeping a completed run completed", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const active = pipeline(6201, { state: pipelineCalls === 1 ? "PENDING" : "IN_PROGRESS" });
+        const other = pipeline(6202, { selector: { type: "custom", pattern: "deploy" } });
+        return response(page([active, other]));
+      }
+      return undefined;
+    });
+
+    const { outcome, progress } = await watch({ timeoutSeconds: 15 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 6202, state: "completed" },
+      { selector: "default", build: 6201, state: "in_progress" },
+    ]);
+    expect(progress.some((line) => line.includes("build 6201 (default): pending"))).toBe(true);
+    expect(progress.some((line) => line.includes("build 6201 (default): in_progress"))).toBe(true);
   });
 
   it("does not let a stale page replace a completed run with an active one", async () => {

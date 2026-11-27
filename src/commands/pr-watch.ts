@@ -93,6 +93,9 @@ export async function watchPullRequest(
   let prUrl = "";
   const unidentified = new Map<string, Set<string>>();
   const excluded = new Set<string>();
+  // A selector whose selected run was excluded loses its candidate until a
+  // fresh scan lists a qualifying run for it again; until then no verdict.
+  const exclusionGaps = new Set<string>();
   let unkeyedUnidentified = false;
   let scanned = false;
   let polls = 0;
@@ -164,6 +167,7 @@ export async function watchPullRequest(
     if (runs.some((run) => run.state !== "completed")) return "pending";
     if (unresolvedIdentity()) return "identity-unresolved";
     if (!scanned) return "unconfirmed";
+    if (exclusionGaps.size > 0) return "unconfirmed";
     return runs.length === 0 ? "no-matching-pipeline" : "unconfirmed";
   };
 
@@ -208,6 +212,7 @@ export async function watchPullRequest(
     // An unresolved target could belong to any selector, so no verdict taken
     // from the current selection is final.
     if (unresolvedIdentity()) return { reason: "identity-unresolved", terminal: false };
+    if (exclusionGaps.size > 0) return { reason: "unconfirmed", terminal: false };
     if (runs.some((run) => run.conflict)) return { reason: "conflicting", terminal: true };
     const results = runs.map((run) => run.result);
     if (results.includes("failed")) return { reason: "failed", terminal: true };
@@ -238,6 +243,7 @@ export async function watchPullRequest(
       selected.clear();
       unidentified.clear();
       excluded.clear();
+      exclusionGaps.clear();
       unkeyedUnidentified = false;
       scanned = false;
       printedStates.clear();
@@ -353,6 +359,19 @@ export async function watchPullRequest(
     // The API list is authoritative only for runs it still returns. Keep the
     // newest run seen per selector for this head, so a transient omission or a
     // stale page cannot hide a failing run and turn a pass into a false one.
+    const gapsBeforeScan = new Set(exclusionGaps);
+    const observed = new Set<string>();
+    const excludeRun = (keys: string[], page: Map<string, SelectedPipeline>): void => {
+      for (const key of keys) excluded.add(key);
+      for (const map of [selected, page]) {
+        for (const [selector, current] of map) {
+          if (!keys.some((key) => identityKeysOf(current).includes(key))) continue;
+          map.delete(selector);
+          printedStates.delete(selector);
+          if (map === selected) exclusionGaps.add(selector);
+        }
+      }
+    };
     let path = `${repoPath(repo)}/pipelines`;
     let query: Record<string, string | number | undefined> | undefined = {
       pagelen: PAGE_SIZE,
@@ -377,6 +396,7 @@ export async function watchPullRequest(
         const classification = classifyPipeline(target, sha, prId);
         if (keys.some((key) => excluded.has(key))) {
           forgetUnidentified(keys);
+          excludeRun(keys, pageBest);
           continue;
         }
         if (classification === "unidentified") {
@@ -386,23 +406,15 @@ export async function watchPullRequest(
         }
         forgetUnidentified(keys);
         if (classification === "ignore") {
-          for (const key of keys) excluded.add(key);
-          const uuid = text(raw, "uuid");
-          const build = number(raw, "build_number");
-          for (const map of [selected, pageBest]) {
-            for (const [selector, current] of map) {
-              if ((!!uuid && current.uuid === uuid) || (build !== undefined && current.build === build)) {
-                map.delete(selector);
-                printedStates.delete(selector);
-              }
-            }
-          }
+          excludeRun(keys, pageBest);
           continue;
         }
         const run = selectedPipeline(raw, target);
+        observed.add(run.selector);
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
+        if (identityKeysOf(run).some((key) => excluded.has(key))) continue;
         selected.set(selector, mergeRun(selected.get(selector), run));
       }
       const next = payload["next"];
@@ -418,6 +430,8 @@ export async function watchPullRequest(
       followed.add(next);
       ({ path, query } = nextPage(next));
     }
+    for (const selector of gapsBeforeScan)
+      if (observed.has(selector)) exclusionGaps.delete(selector);
     for (const [selector, run] of selected) {
       const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
       if (printedStates.get(selector) === label) continue;
@@ -487,9 +501,15 @@ function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline
 }
 
 function identityKeys(raw: JsonObject): string[] {
+  return runKeys(text(raw, "uuid"), number(raw, "build_number"));
+}
+
+function identityKeysOf(run: SelectedPipeline): string[] {
+  return runKeys(run.uuid, run.build);
+}
+
+function runKeys(uuid: string, build: number | undefined): string[] {
   const keys: string[] = [];
-  const uuid = text(raw, "uuid");
-  const build = number(raw, "build_number");
   if (uuid) keys.push(uuid);
   if (build !== undefined) keys.push(`build-${build}`);
   return keys;
@@ -526,7 +546,8 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
   const sameRun = (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
   if (!sameRun) return isNewer(run, current) ? run : current;
   if (current.state === "completed" && run.state !== "completed") return current;
-  if (current.state !== "completed" && run.state === "completed") return run;
+  if (run.state !== "completed") return run;
+  if (current.state !== "completed") return run;
   if (!run.result) return current;
   if (!current.result) return run;
   if (run.conflict || current.conflict || run.result !== current.result) {
