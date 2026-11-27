@@ -58,6 +58,7 @@ interface SelectedPipeline {
   url?: string;
   createdOn: string;
   conflict?: boolean;
+  aliases: string[];
 }
 
 // Stops the polling loop without losing the state gathered so far.
@@ -109,13 +110,20 @@ export async function watchPullRequest(
     for (const alias of group) unidentified.set(alias, group);
   };
 
-  const forgetUnidentified = (keys: string[]): void => {
+  const takeUnidentified = (keys: string[]): string[] => {
     const groups = new Set<Set<string>>();
     for (const key of keys) {
       const group = unidentified.get(key);
       if (group) groups.add(group);
     }
-    for (const group of groups) for (const alias of group) unidentified.delete(alias);
+    const aliases: string[] = [];
+    for (const group of groups) {
+      for (const alias of group) {
+        unidentified.delete(alias);
+        aliases.push(alias);
+      }
+    }
+    return aliases;
   };
 
   const unidentifiedRuns = (): number => new Set(unidentified.values()).size;
@@ -400,9 +408,10 @@ export async function watchPullRequest(
         const target = value["target"];
         const keys = identityKeys(raw);
         const classification = classifyPipeline(target, sha, prId);
-        if (keys.some((key) => excluded.has(key))) {
-          forgetUnidentified(keys);
-          excludeRun(keys, pageBest);
+        const resolved = classification === "unidentified" ? [] : takeUnidentified(keys);
+        const observedKeys = [...keys, ...resolved];
+        if (observedKeys.some((key) => excluded.has(key))) {
+          excludeRun(observedKeys, pageBest);
           continue;
         }
         if (classification === "unidentified") {
@@ -410,18 +419,18 @@ export async function watchPullRequest(
           else rememberUnidentified(keys);
           continue;
         }
-        forgetUnidentified(keys);
         if (classification === "ignore") {
-          excludeRun(keys, pageBest);
+          excludeRun(observedKeys, pageBest);
           continue;
         }
-        const run = selectedPipeline(raw, target);
+        const run = { ...selectedPipeline(raw, target), aliases: resolved };
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
         if (identityKeysOf(run).some((key) => excluded.has(key))) continue;
-        selected.set(selector, mergeRun(selected.get(selector), run));
-        scanCandidates.set(selector, run);
+        const merged = mergeRun(selected.get(selector), run);
+        selected.set(selector, merged);
+        scanCandidates.set(selector, merged);
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -503,6 +512,7 @@ function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline
     result: nestedText(raw, "state", "result", "name").toLowerCase(),
     url: nestedText(raw, "links", "html", "href") || undefined,
     createdOn,
+    aliases: [],
   };
 }
 
@@ -511,7 +521,7 @@ function identityKeys(raw: JsonObject): string[] {
 }
 
 function identityKeysOf(run: SelectedPipeline): string[] {
-  return runKeys(run.uuid, run.build);
+  return [...new Set([...runKeys(run.uuid, run.build), ...run.aliases])];
 }
 
 function runKeys(uuid: string, build: number | undefined): string[] {
@@ -562,7 +572,11 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
     }
     return run;
   })();
-  return merged.uuid ? merged : { ...merged, uuid: current.uuid || run.uuid };
+  return {
+    ...merged,
+    uuid: merged.uuid || current.uuid,
+    aliases: [...new Set([...current.aliases, ...merged.aliases])],
+  };
 }
 
 // Follows a pagination link only when it stays on this pipeline list.

@@ -1676,6 +1676,59 @@ describe("pr watch", () => {
     expect(progress.some((line) => line.includes("build 6201 (default): in_progress"))).toBe(true);
   });
 
+  it("carries an unidentified run's build alias into exclusion", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const unknown = pipeline(6901, { prId: null });
+        const aliasOnly: Record<string, unknown> = pipeline(6901, { prId: 43 });
+        delete aliasOnly["build_number"];
+        const keyless: Record<string, unknown> = pipeline(6901);
+        delete keyless["uuid"];
+        if (pipelineCalls === 1) return response(page([unknown]));
+        if (pipelineCalls === 2) return response(page([aliasOnly]));
+        if (pipelineCalls === 3) return response(page([keyless]));
+        return response(page([]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("keeps an unidentified run's uuid when a build-only snapshot resolves it", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const keyless: Record<string, unknown> = pipeline(7001);
+        delete keyless["uuid"];
+        const aliasOnly: Record<string, unknown> = pipeline(7001, { prId: 43 });
+        delete aliasOnly["build_number"];
+        if (pipelineCalls === 1) return response(page([pipeline(7001, { prId: null })]));
+        if (pipelineCalls === 2) return response(page([keyless]));
+        if (pipelineCalls === 3) return response(page([aliasOnly]));
+        return response(page([]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
   it("does not let a stale page replace a completed run with an active one", async () => {
     let pipelineCalls = 0;
     serve((url) => {
