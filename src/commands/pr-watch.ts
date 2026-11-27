@@ -7,10 +7,9 @@ import {
   type JsonObject,
 } from "../client.js";
 import type { RepoContext } from "../context.js";
-import { compact, jsonArray, nestedText, number, object, repoHint, repoPath, text } from "./utils.js";
+import { compact, nestedText, number, object, repoHint, repoPath, text } from "./utils.js";
 
 const PAGE_SIZE = 100;
-const MAX_PAGES = 10;
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
 // A `--timeout 0` single round still needs a bound on its own requests.
 const SINGLE_ROUND_REQUEST_TIMEOUT_MS = 30_000;
@@ -234,6 +233,8 @@ export async function watchPullRequest(
       // reached by sleeping exactly to the deadline.
       if (polls > 0 && now() >= deadline) return finish(deadlineReason());
       polls++;
+      // Every poll starts an unconfirmed observation, even before its PR read.
+      scanned = false;
 
       const state = applyPr(object(await request(prPath)));
 
@@ -244,7 +245,6 @@ export async function watchPullRequest(
       }
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
-      scanned = false;
       await listPipelines(request, ctx, id, fullHead);
       scanned = true;
 
@@ -293,10 +293,16 @@ export async function watchPullRequest(
       sort: "-created_on",
       "target.commit.hash": sha,
     };
-    for (let page = 1; ; page++) {
+    for (;;) {
       const payload = object(await doRequest(path, query));
+      const values = payload["values"];
+      if (!Array.isArray(values)) {
+        throw new AxiError("Bitbucket returned an incomplete pipeline page", "API_ERROR", [
+          "The watch cannot confirm this commit's pipelines from a page without a value list",
+        ]);
+      }
       const pageBest = new Map<string, SelectedPipeline>();
-      for (const value of jsonArray(payload["values"])) {
+      for (const value of values) {
         const raw = object(value);
         const identity = pipelineIdentity(raw);
         const classification = classifyPipeline(raw, sha, prId);
@@ -321,14 +327,10 @@ export async function watchPullRequest(
           (current?.build !== undefined && current.build === run.build);
         if (!current || sameRun || isNewer(run, current)) selected.set(selector, run);
       }
-      const next = text(payload, "next");
-      if (!next) break;
-      if (page >= MAX_PAGES) {
-        throw new AxiError(
-          `Bitbucket returned more than ${MAX_PAGES * PAGE_SIZE} pipelines for this commit`,
-          "API_ERROR",
-          ["Narrow the watch with a newer head, or inspect `bitbucket-axi pipeline list`"],
-        );
+      const next = payload["next"];
+      if (next === undefined || next === null) break;
+      if (typeof next !== "string") {
+        throw new AxiError("Bitbucket returned an invalid pagination link", "API_ERROR");
       }
       ({ path, query } = nextPage(next));
     }

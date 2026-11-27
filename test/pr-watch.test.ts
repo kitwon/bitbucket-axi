@@ -952,6 +952,82 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 1301 }]);
   });
 
+  it("follows pagination past ten pages to the matching run", async () => {
+    const pipelinePage = (pageNo: number) =>
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=${pageNo + 1}&sort=-created_on&target.commit.hash=${FULL}`;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        const pageNo = Number(url.searchParams.get("page") ?? "1");
+        return pageNo >= 12
+          ? response(page([pipeline(3001)]))
+          : response(page([], pipelinePage(pageNo)));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 0 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([{ build: 3001 }]);
+    expect(
+      fetchMock.mock.calls.filter(([input]) => isPipelineRequest(new URL(String(input)))),
+    ).toHaveLength(12);
+  });
+
+  it("rejects a pipeline page without a value list instead of passing", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response({ pagelen: 100 });
+        return response(page([pipeline(3101)], next));
+      }
+      return undefined;
+    });
+
+    await expect(watch({ timeoutSeconds: 0 })).rejects.toThrow("incomplete pipeline page");
+  });
+
+  it("rejects a pagination link that is not a URL", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response({ pagelen: 100, values: [], next: 5 });
+      return undefined;
+    });
+
+    await expect(watch({ timeoutSeconds: 0 })).rejects.toThrow("invalid pagination link");
+  });
+
+  it("does not report no matching pipeline when a later poll stops before listing", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        if (prCalls >= 2) {
+          clock = 20_000;
+          throw new Error("socket hang up");
+        }
+        return response(prPayload());
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 20 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
   it("resolves an abbreviated head in the fork source repository", async () => {
     const requested: string[] = [];
     serve((url) => {
