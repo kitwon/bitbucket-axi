@@ -350,6 +350,90 @@ describe("pr watch", () => {
     expect(pipelineCalls).toBe(2);
   });
 
+  it("does not report the old head's pipelines when confirmation observes a new head", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ hash: prCalls === 1 ? RAW : RAW_B }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(2301)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 0 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.result).toBe("pending");
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.output.source).toMatchObject({ commit: RAW_B });
+    expect(outcome.output.pipelines).toEqual([]);
+    expect(prCalls).toBe(2);
+  });
+
+  it("returns the verdict established on the head that then closed", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ state: prCalls === 1 ? "OPEN" : "MERGED" }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(2401)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 0 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.pull_request).toMatchObject({ state: "merged" });
+    expect(prCalls).toBe(2);
+  });
+
+  it("reports an unidentified target as inconclusive when pagination stalls at the deadline", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        clock = 10_000;
+        return response(page([pipeline(2501, { prId: null })], next));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 10 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("page=2"))).toHaveLength(0);
+  });
+
+  it("reports the fork source of a PR first observed closed", async () => {
+    serve((url) =>
+      isPrRequest(url)
+        ? response(prPayload({ state: "DECLINED", repo: "acme/fork", branch: "fix/fork" }))
+        : undefined,
+    );
+
+    const { outcome } = await watch();
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("pr-closed");
+    expect(outcome.output.source).toEqual({
+      repository: "acme/fork",
+      branch: "fix/fork",
+      commit: RAW,
+    });
+  });
+
   it("drops an unidentified run once a later poll conclusively excludes it", async () => {
     let pipelineCalls = 0;
     serve((url) => {

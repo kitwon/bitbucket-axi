@@ -92,7 +92,6 @@ export async function watchPullRequest(
   let prState = "";
   let prUrl = "";
   const unidentified = new Set<string>();
-  let lastReason: WatchReason = "no-matching-pipeline";
   let polls = 0;
 
   // Keeps requests inside the watch deadline (except a --timeout 0 round,
@@ -132,8 +131,10 @@ export async function watchPullRequest(
   };
 
   const deadlineReason = (): WatchReason => {
-    if (lastReason === "identity-unresolved") return "identity-unresolved";
-    return selected.size === 0 ? "no-matching-pipeline" : "pending";
+    const runs = [...selected.values()];
+    if (runs.some((run) => run.state !== "completed")) return "pending";
+    if (unidentified.size > 0) return "identity-unresolved";
+    return runs.length === 0 ? "no-matching-pipeline" : "pending";
   };
 
   const finish = (reason: WatchReason): WatchOutcome => {
@@ -185,6 +186,32 @@ export async function watchPullRequest(
     return { reason: "success", terminal: true };
   };
 
+  // Applies one PR response: a changed head clears every run selected for the
+  // previous head before anything reads the selection.
+  const applyPr = (pr: JsonObject): string => {
+    const state = text(pr, "state").toUpperCase() || "UNKNOWN";
+    const raw = nestedText(pr, "source", "commit", "hash").toLowerCase();
+    if (!raw) {
+      throw new AxiError("pull request has no source commit", "API_ERROR", [
+        "The pull request head cannot be watched until Bitbucket reports a commit",
+      ]);
+    }
+    prUrl = nestedText(pr, "links", "html", "href") || prUrl;
+    if (raw !== rawHead) {
+      if (rawHead) progress(`head changed from ${rawHead} to ${raw}`);
+      rawHead = raw;
+      fullHead = "";
+      selected.clear();
+      unidentified.clear();
+      printedStates.clear();
+      progress(`head ${raw}${nestedText(pr, "source", "branch", "name") ? ` on ${nestedText(pr, "source", "branch", "name")}` : ""}`);
+    }
+    prState = state;
+    sourceRepo = nestedText(pr, "source", "repository", "full_name") || ctx.nwo;
+    headBranch = nestedText(pr, "source", "branch", "name") || headBranch;
+    return state;
+  };
+
   try {
     progress(`watching PR ${id} in ${ctx.nwo}`);
     for (;;) {
@@ -194,50 +221,28 @@ export async function watchPullRequest(
       if (polls > 0 && now() >= deadline) return finish(deadlineReason());
       polls++;
 
-      const pr = object(await request(prPath));
-      const nextState = text(pr, "state").toUpperCase() || "UNKNOWN";
-      const nextRaw = nestedText(pr, "source", "commit", "hash").toLowerCase();
-      prUrl = nestedText(pr, "links", "html", "href") || prUrl;
-      if (!nextRaw) {
-        throw new AxiError("pull request has no source commit", "API_ERROR", [
-          "The pull request head cannot be watched until Bitbucket reports a commit",
-        ]);
-      }
+      const state = applyPr(object(await request(prPath)));
 
-      if (nextRaw !== rawHead) {
-        if (rawHead) progress(`head changed from ${rawHead} to ${nextRaw}`);
-        rawHead = nextRaw;
-        fullHead = "";
-        selected.clear();
-        unidentified.clear();
-        printedStates.clear();
-        lastReason = "no-matching-pipeline";
-        progress(`head ${nextRaw}${nestedText(pr, "source", "branch", "name") ? ` on ${nestedText(pr, "source", "branch", "name")}` : ""}`);
-      }
-
-      if (nextState !== "OPEN") {
-        prState = nextState;
-        progress(`pull request is ${nextState.toLowerCase()}`);
+      if (state !== "OPEN") {
+        progress(`pull request is ${state.toLowerCase()}`);
         const evaluation = evaluate();
         return finish(evaluation.terminal ? evaluation.reason : "pr-closed");
       }
-
-      prState = nextState;
-      sourceRepo = nestedText(pr, "source", "repository", "full_name") || ctx.nwo;
-      headBranch = nestedText(pr, "source", "branch", "name") || headBranch;
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
       await listPipelines(request, ctx, id, fullHead);
 
       const evaluation = evaluate();
-      lastReason = evaluation.reason;
       if (evaluation.terminal) {
         // A terminal run only counts after the same head is still current.
-        const confirm = object(await request(prPath));
-        const confirmState = text(confirm, "state").toUpperCase();
-        const confirmRaw = nestedText(confirm, "source", "commit", "hash").toLowerCase();
-        if (confirmState === "OPEN" && confirmRaw === rawHead) {
-          prUrl = nestedText(confirm, "links", "html", "href") || prUrl;
+        const confirmedHead = rawHead;
+        const confirmState = applyPr(object(await request(prPath)));
+        if (confirmState !== "OPEN") {
+          progress(`pull request is ${confirmState.toLowerCase()}`);
+          const confirmed = evaluate();
+          return finish(confirmed.terminal ? confirmed.reason : "pr-closed");
+        }
+        if (rawHead === confirmedHead) {
           progress(`result ${evaluation.reason}`);
           return finish(evaluation.reason);
         }
