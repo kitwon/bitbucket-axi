@@ -244,14 +244,23 @@ export async function watchPullRequest(
     return state;
   };
 
+  const selectionSignature = (): string =>
+    [...selected.entries()]
+      .map(([selector, run]) => `${selector}:${run.build}:${run.state}:${run.result}`)
+      .sort()
+      .join("|");
+
   const rescan = async (): Promise<{
     state: string;
     changed: boolean;
+    reselected: boolean;
     reason: WatchReason | undefined;
   }> => {
     const head = rawHead;
     const before = applyPr(object(await request(prPath)));
-    if (rawHead !== head) return { state: before, changed: true, reason: undefined };
+    if (rawHead !== head)
+      return { state: before, changed: true, reselected: false, reason: undefined };
+    const signature = selectionSignature();
     scanned = false;
     await listPipelines(request, ctx, id, fullHead);
     scanned = true;
@@ -260,6 +269,7 @@ export async function watchPullRequest(
     return {
       state: after,
       changed: rawHead !== head || after !== before,
+      reselected: selectionSignature() !== signature,
       reason: evaluation.terminal ? evaluation.reason : undefined,
     };
   };
@@ -285,6 +295,10 @@ export async function watchPullRequest(
           progress("pull request reopened; polling again");
           continue;
         }
+        if (observed.reselected) {
+          progress("pipelines changed while confirming the result; polling again");
+          continue;
+        }
         return finish(observed.reason ?? "pr-closed");
       }
 
@@ -297,6 +311,10 @@ export async function watchPullRequest(
         const observed = await rescan();
         if (observed.changed) {
           progress("observations changed while confirming the result; polling again");
+          continue;
+        }
+        if (observed.reselected) {
+          progress("pipelines changed while confirming the result; polling again");
           continue;
         }
         if (observed.state !== "OPEN") progress(`pull request is ${observed.state.toLowerCase()}`);
@@ -385,8 +403,8 @@ export async function watchPullRequest(
         // replaces a completed observation of the same build.
         if (sameRun) {
           if (current.state === "completed" && run.state !== "completed") continue;
-          if (!isNewer(run, current) && !(run.state === "completed" && current.state !== "completed"))
-            continue;
+          const progressed = current.state !== "completed" && run.state === "completed";
+          if (!progressed && Date.parse(run.createdOn) < Date.parse(current.createdOn)) continue;
           selected.set(selector, run);
           continue;
         }

@@ -1425,6 +1425,49 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("failed");
   });
 
+  it("keeps a later terminal result for the same build when the timestamp does not move", async () => {
+    const at = "2026-01-01T10:00:00Z";
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const raw = pipeline(4701, { createdOn: at });
+        return response(
+          page([pipelineCalls === 1 ? { ...raw, state: { name: "COMPLETED" } } : raw]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.reason).toBe("success");
+  });
+
+  it("repeats the confirmation when a newer run replaces the confirmed one", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([pipeline(4801)]));
+        if (pipelineCalls === 2) return response(page([pipeline(4802)]));
+        return response(page([pipeline(4803, { result: "FAILED" }), pipeline(4802)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4803, result: "failed" }]);
+  });
+
   it("resolves an abbreviated head in the fork source repository", async () => {
     const requested: string[] = [];
     serve((url) => {
