@@ -245,6 +245,156 @@ describe("pr watch", () => {
     expect(progress.some((line) => line.includes("build 302 (default): completed/successful"))).toBe(true);
   });
 
+  it("keeps watching an active selector so a newer rerun can replace an earlier failure", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const custom = pipeline(1602, {
+          state: pipelineCalls === 1 ? "IN_PROGRESS" : "COMPLETED",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        if (pipelineCalls === 1) return response(page([pipeline(1601, { result: "FAILED" }), custom]));
+        const rerun = pipeline(1603, {
+          createdOn: "2026-01-01T11:00:00Z",
+          state: pipelineCalls === 2 ? "IN_PROGRESS" : "COMPLETED",
+        });
+        return response(page([pipeline(1601, { result: "FAILED" }), custom, rerun]));
+      }
+      return undefined;
+    });
+
+    const { outcome, progress } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.reason).toBe("success");
+    expect(pipelineCalls).toBe(3);
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 1602, state: "completed" },
+      { selector: "default", build: 1603, state: "completed", result: "successful" },
+    ]);
+    expect(progress.some((line) => line.includes("build 1602 (custom:deploy): in_progress"))).toBe(true);
+  });
+
+  it("times out as pending with per-run states when a selector stays active after a failure", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(1701, { result: "ERROR" }),
+          pipeline(1702, {
+            state: "PAUSED",
+            selector: { type: "custom", pattern: "deploy" },
+          }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 15 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.result).toBe("pending");
+    expect(outcome.output.reason).toBe("pending");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 1702, state: "paused" },
+      { selector: "default", build: 1701, state: "completed", result: "error" },
+    ]);
+  });
+
+  it("does not return the previous head's pass when the PR closes on a new head", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        if (prCalls === 1) return response(prPayload());
+        return response(prPayload({ state: "MERGED", hash: RAW_B }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(1801)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch();
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("pr-closed");
+    expect(outcome.output.pipelines).toEqual([]);
+    expect(outcome.output.pull_request).toMatchObject({ state: "merged" });
+  });
+
+  it("drops an unidentified run once a later poll reports its matching PR id", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page(pipelineCalls === 1 ? [pipeline(1901, { prId: null })] : [pipeline(1901)]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+    expect(pipelineCalls).toBe(2);
+  });
+
+  it("drops an unidentified run once a later poll conclusively excludes it", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(page([
+          pipeline(2001, pipelineCalls === 1 ? { prId: null } : { prId: 43 }),
+          pipeline(2002, { state: pipelineCalls === 1 ? "IN_PROGRESS" : "COMPLETED" }),
+        ]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+    expect(outcome.output.pipelines).toMatchObject([{ build: 2002, state: "completed" }]);
+  });
+
+  it("keeps retrying a short Retry-After until the deadline instead of a fixed cap", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls <= 7)
+          return response({ error: { message: "rate limited" } }, 429, { "retry-after": "1" });
+        return response(page([pipeline(2101)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(sleeps).toEqual([1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
+    expect(pipelineCalls).toBe(8);
+  });
+
   it("follows a head change and ignores the previous head's result", async () => {
     let prCalls = 0;
     let pipelineBCalls = 0;
@@ -357,7 +507,7 @@ describe("pr watch", () => {
 
   it.each([
     ["FAILED", "failed", 1],
-    ["ERROR", "failed", 1],
+    ["ERROR", "error", 1],
     ["STOPPED", "stopped", 1],
     ["EXPIRED", "expired", 1],
     ["UNRECOGNIZED", "unknown", 1],

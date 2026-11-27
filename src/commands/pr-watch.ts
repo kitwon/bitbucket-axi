@@ -11,7 +11,6 @@ import { compact, jsonArray, nestedText, number, object, repoHint, repoPath, tex
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 10;
-const MAX_RATE_LIMIT_RETRIES = 5;
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
 // A `--timeout 0` single round still needs a bound on its own requests.
 const SINGLE_ROUND_REQUEST_TIMEOUT_MS = 30_000;
@@ -33,6 +32,7 @@ export interface WatchOutcome {
 type WatchReason =
   | "success"
   | "failed"
+  | "error"
   | "stopped"
   | "expired"
   | "unknown"
@@ -101,7 +101,7 @@ export async function watchPullRequest(
     path: string,
     query?: Record<string, string | number | undefined>,
   ): Promise<Json> => {
-    for (let attempt = 0; ; attempt++) {
+    for (;;) {
       if (options.signal?.aborted) throw new EndWatch("interrupted");
       const budget = options.timeoutSeconds === 0
         ? SINGLE_ROUND_REQUEST_TIMEOUT_MS
@@ -120,9 +120,7 @@ export async function watchPullRequest(
           throw error;
         }
         const wait = Math.max(1, error.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS);
-        if (attempt >= MAX_RATE_LIMIT_RETRIES || now() + wait * 1000 >= deadline) {
-          throw new EndWatch("rate-limited");
-        }
+        if (now() + wait * 1000 >= deadline) throw new EndWatch("rate-limited");
         progress(`rate limited by Bitbucket; retrying in ${wait}s`);
         await sleep(wait * 1000, options.signal);
         if (options.signal?.aborted) throw new EndWatch("interrupted");
@@ -173,15 +171,13 @@ export async function watchPullRequest(
 
   const evaluate = (): Evaluation => {
     const runs = [...selected.values()];
-    const results = runs
-      .filter((run) => run.state === "completed")
-      .map((run) => run.result);
-    if (results.includes("failed") || results.includes("error"))
-      return { reason: "failed", terminal: true };
-    if (results.includes("stopped")) return { reason: "stopped", terminal: true };
-    if (results.includes("expired")) return { reason: "expired", terminal: true };
     if (runs.some((run) => run.state !== "completed"))
       return { reason: "pending", terminal: false };
+    const results = runs.map((run) => run.result);
+    if (results.includes("failed")) return { reason: "failed", terminal: true };
+    if (results.includes("error")) return { reason: "error", terminal: true };
+    if (results.includes("stopped")) return { reason: "stopped", terminal: true };
+    if (results.includes("expired")) return { reason: "expired", terminal: true };
     if (results.some((result) => result !== "successful"))
       return { reason: "unknown", terminal: true };
     if (unidentified.size > 0) return { reason: "identity-unresolved", terminal: false };
@@ -208,23 +204,22 @@ export async function watchPullRequest(
         ]);
       }
 
-      if (nextState !== "OPEN") {
-        prState = nextState;
-        progress(`pull request is ${nextState.toLowerCase()}`);
-        const evaluation = evaluate();
-        return finish(evaluation.terminal ? evaluation.reason : "pr-closed");
-      }
-
       if (nextRaw !== rawHead) {
         if (rawHead) progress(`head changed from ${rawHead} to ${nextRaw}`);
         rawHead = nextRaw;
         fullHead = "";
         selected.clear();
-        lastReason = "no-matching-pipeline";
         unidentified.clear();
         printedStates.clear();
         lastReason = "no-matching-pipeline";
         progress(`head ${nextRaw}${nestedText(pr, "source", "branch", "name") ? ` on ${nestedText(pr, "source", "branch", "name")}` : ""}`);
+      }
+
+      if (nextState !== "OPEN") {
+        prState = nextState;
+        progress(`pull request is ${nextState.toLowerCase()}`);
+        const evaluation = evaluate();
+        return finish(evaluation.terminal ? evaluation.reason : "pr-closed");
       }
 
       prState = nextState;
@@ -282,12 +277,17 @@ export async function watchPullRequest(
       const scanned = new Map<string, SelectedPipeline>();
       for (const value of jsonArray(payload["values"])) {
         const raw = object(value);
+        const identity = pipelineIdentity(raw);
         const classification = classifyPipeline(raw, sha, prId);
-        if (classification === "ignore") continue;
-        if (classification === "unidentified") {
-          unidentified.add(pipelineIdentity(raw));
+        if (classification === "ignore") {
+          unidentified.delete(identity);
           continue;
         }
+        if (classification === "unidentified") {
+          unidentified.add(identity);
+          continue;
+        }
+        unidentified.delete(identity);
         const run = selectedPipeline(raw);
         const best = scanned.get(run.selector);
         if (!best || isNewer(run, best)) scanned.set(run.selector, run);
@@ -439,7 +439,13 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function kindFor(reason: WatchReason): ResultKind {
   if (reason === "success") return "pass";
-  if (reason === "failed" || reason === "stopped" || reason === "expired" || reason === "unknown")
+  if (
+    reason === "failed" ||
+    reason === "error" ||
+    reason === "stopped" ||
+    reason === "expired" ||
+    reason === "unknown"
+  )
     return "fail";
   if (reason === "identity-unresolved" || reason === "pr-closed") return "inconclusive";
   return "pending";
@@ -456,7 +462,13 @@ function exitCodeFor(reason: WatchReason, kind: ResultKind): number {
 
 function helpFor(reason: WatchReason, ctx: RepoContext): string[] {
   const hint = repoHint(ctx);
-  if (reason === "failed" || reason === "stopped" || reason === "expired" || reason === "unknown")
+  if (
+    reason === "failed" ||
+    reason === "error" ||
+    reason === "stopped" ||
+    reason === "expired" ||
+    reason === "unknown"
+  )
     return [`Run \`bitbucket-axi pipeline view <uuid>${hint}\` for the selected run`];
   if (reason === "pending")
     return ["At least one selected pipeline was still active at the deadline", "Rerun with a larger --timeout to keep watching"];
@@ -473,7 +485,7 @@ function helpFor(reason: WatchReason, ctx: RepoContext): string[] {
   if (reason === "pr-closed")
     return ["The pull request left open state before a terminal pipeline result was confirmed"];
   if (reason === "rate-limited")
-    return ["Bitbucket rate limiting outlasted the watch deadline", "Retry after the limit clears"];
+    return ["Bitbucket rate limiting prevented a result before the watch deadline", "Retry after the limit clears"];
   if (reason === "interrupted")
     return ["The watch was interrupted before a verdict was confirmed"];
   return [];

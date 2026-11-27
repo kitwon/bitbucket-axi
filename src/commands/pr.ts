@@ -25,7 +25,7 @@ notes[4]:
   --body and --body-file are mutually exclusive. The file is read as UTF-8, with its Markdown and trailing newline unchanged.
   --body is checked before it is sent: every Downloads image it references must exist under its exact URL name.
   The saved description is read back and must exactly equal the input; serialized {description: ...} envelopes are rejected before sending.
-  watch follows the pull request head and reports native Pipelines attached to this exact pull request and commit. Progress goes to stderr; the final result goes to stdout. Exit codes: 0 passed, 1 failed/stopped/expired/unknown, 3 inconclusive (PR closed or unidentified target), 8 still active, no matching pipeline, or rate limited at the deadline, 130 interrupted.
+  watch follows the pull request head and reports native Pipelines attached to this exact pull request and commit. Progress goes to stderr; the final result goes to stdout. Exit codes: 0 passed, 1 failed/error/stopped/expired/unknown, 3 inconclusive (PR closed or unidentified target), 8 still active, no matching pipeline, or rate limited at the deadline, 130 interrupted.
 examples[4]:
   bitbucket-axi pr list --state open
   bitbucket-axi pr view 42 --full
