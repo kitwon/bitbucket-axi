@@ -563,6 +563,70 @@ describe("pr watch", () => {
     expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
+  it("does not report an older failure when a newer unidentified rerun could replace it", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(2601, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" }),
+          pipeline(2602, { prId: null, createdOn: "2026-01-01T11:00:00Z" }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
+  });
+
+  it("does not return an older failure when the PR closes with a newer unidentified rerun", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prCalls === 1 ? prPayload() : prPayload({ state: "MERGED" }));
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(2611, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" }),
+          pipeline(2612, { prId: null, createdOn: "2026-01-01T11:00:00Z" }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("pr-closed");
+  });
+
+  it("lets a newer matching run settle an older unidentified run", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(2701, { prId: null, createdOn: "2026-01-01T10:00:00Z" }),
+          pipeline(2702, { createdOn: "2026-01-01T11:00:00Z" }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 0 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.result).toBe("pass");
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.pipelines).toMatchObject([{ selector: "default", build: 2702 }]);
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+  });
+
   it("requires every selected selector to finish before passing", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());

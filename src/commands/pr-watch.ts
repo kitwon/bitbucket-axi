@@ -91,7 +91,7 @@ export async function watchPullRequest(
   let headBranch = "";
   let prState = "";
   let prUrl = "";
-  const unidentified = new Set<string>();
+  const unidentified = new Map<string, SelectedPipeline>();
   let polls = 0;
 
   // Keeps requests inside the watch deadline (except a --timeout 0 round,
@@ -174,6 +174,9 @@ export async function watchPullRequest(
     const runs = [...selected.values()];
     if (runs.some((run) => run.state !== "completed"))
       return { reason: "pending", terminal: false };
+    // An unresolved target newer than the run selected for its selector could
+    // replace that run, so no verdict taken from the selection is final.
+    if (unidentified.size > 0) return { reason: "identity-unresolved", terminal: false };
     const results = runs.map((run) => run.result);
     if (results.includes("failed")) return { reason: "failed", terminal: true };
     if (results.includes("error")) return { reason: "error", terminal: true };
@@ -181,7 +184,6 @@ export async function watchPullRequest(
     if (results.includes("expired")) return { reason: "expired", terminal: true };
     if (results.some((result) => result !== "successful"))
       return { reason: "unknown", terminal: true };
-    if (unidentified.size > 0) return { reason: "identity-unresolved", terminal: false };
     if (runs.length === 0) return { reason: "no-matching-pipeline", terminal: false };
     return { reason: "success", terminal: true };
   };
@@ -284,16 +286,16 @@ export async function watchPullRequest(
         const raw = object(value);
         const identity = pipelineIdentity(raw);
         const classification = classifyPipeline(raw, sha, prId);
+        const run = selectedPipeline(raw);
         if (classification === "ignore") {
           unidentified.delete(identity);
           continue;
         }
         if (classification === "unidentified") {
-          unidentified.add(identity);
+          unidentified.set(identity, run);
           continue;
         }
         unidentified.delete(identity);
-        const run = selectedPipeline(raw);
         const best = scanned.get(run.selector);
         if (!best || isNewer(run, best)) scanned.set(run.selector, run);
       }
@@ -303,6 +305,12 @@ export async function watchPullRequest(
           (!!current?.uuid && current.uuid === run.uuid) ||
           (current?.build !== undefined && current.build === run.build);
         if (!current || sameRun || isNewer(run, current)) selected.set(selector, run);
+      }
+      // A newer selected run for the same selector supersedes an unidentified
+      // one, so it can no longer change the selection.
+      for (const [identity, run] of unidentified) {
+        const current = selected.get(run.selector);
+        if (current && !isNewer(run, current)) unidentified.delete(identity);
       }
       const next = text(payload, "next");
       if (!next) break;
