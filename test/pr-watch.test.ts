@@ -1729,7 +1729,7 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toEqual([]);
   });
 
-  it("keeps aliases that arrive with a losing same-run snapshot", async () => {
+  it("resolves a partial snapshot of a selected run as the same run", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1753,9 +1753,43 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 30 });
 
-    expect(outcome.exitCode).toBe(3);
-    expect(outcome.output.reason).toBe("unconfirmed");
-    expect(outcome.output.pipelines).toEqual([]);
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.reason).toBe("success");
+  });
+
+  it("treats a partial duplicate of a selected run as the same run", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page([pipelineCalls === 1 ? pipeline(7201) : pipeline(7201, { prId: null })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+  });
+
+  it("does not let API redirects carry credentials off api.bitbucket.org", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(7301)]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(0);
+    for (const [, init] of fetchMock.mock.calls) expect(init?.redirect).toBe("error");
   });
 
   it("does not let a stale page replace a completed run with an active one", async () => {

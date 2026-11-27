@@ -369,6 +369,14 @@ export async function watchPullRequest(
     // stale page cannot hide a failing run and turn a pass into a false one.
     const gapsBeforeScan = new Set(exclusionGaps);
     const scanCandidates = new Map<string, SelectedPipeline>();
+    const scanSurvivors = new Map<string, SelectedPipeline>();
+    // A partial entry that repeats an identity already selected for this head
+    // is the same run, not a new unattributable target.
+    const knownRun = (keys: string[]): SelectedPipeline | undefined => {
+      for (const run of [...selected.values(), ...scanCandidates.values()])
+        if (keys.some((key) => identityKeysOf(run).includes(key))) return run;
+      return undefined;
+    };
     const excludeRun = (keys: string[], page: Map<string, SelectedPipeline>): void => {
       for (const key of keys) excluded.add(key);
       for (const [selector, candidate] of scanCandidates) {
@@ -407,23 +415,29 @@ export async function watchPullRequest(
         const raw = value;
         const target = value["target"];
         const keys = identityKeys(raw);
+        const known = knownRun(keys);
         const classification = classifyPipeline(target, sha, prId);
-        const resolved = classification === "unidentified" ? [] : takeUnidentified(keys);
-        const observedKeys = [...keys, ...resolved];
-        if (observedKeys.some((key) => excluded.has(key))) {
-          excludeRun(observedKeys, pageBest);
+        const identity = [...new Set([...keys, ...(known ? identityKeysOf(known) : [])])];
+        if (identity.some((key) => excluded.has(key))) {
+          excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
           continue;
         }
         if (classification === "unidentified") {
+          if (known) {
+            const run = { ...selectedPipeline(raw, target), aliases: identity };
+            pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
+            continue;
+          }
           if (keys.length === 0) unkeyedUnidentified = true;
           else rememberUnidentified(keys);
           continue;
         }
         if (classification === "ignore") {
-          excludeRun(observedKeys, pageBest);
+          excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
           continue;
         }
-        const run = { ...selectedPipeline(raw, target), aliases: resolved };
+        const resolved = takeUnidentified(identity);
+        const run = { ...selectedPipeline(raw, target), aliases: [...new Set([...identity, ...resolved])] };
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
@@ -431,6 +445,7 @@ export async function watchPullRequest(
         const merged = mergeRun(selected.get(selector), run);
         selected.set(selector, merged);
         scanCandidates.set(selector, merged);
+        scanSurvivors.set(selector, merged);
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -445,8 +460,11 @@ export async function watchPullRequest(
       followed.add(next);
       ({ path, query } = nextPage(next, listPath));
     }
-    for (const selector of gapsBeforeScan)
-      if (scanCandidates.has(selector) && selected.has(selector)) exclusionGaps.delete(selector);
+    for (const selector of gapsBeforeScan) {
+      const survivor = scanSurvivors.get(selector);
+      if (survivor && !identityKeysOf(survivor).some((key) => excluded.has(key)))
+        exclusionGaps.delete(selector);
+    }
     for (const [selector, run] of selected) {
       const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
       if (printedStates.get(selector) === label) continue;
@@ -572,10 +590,19 @@ function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline):
     }
     return run;
   })();
+  // Keep every identity either observation knew, including one the winning
+  // state snapshot dropped, so a later exclusion by any alias still matches.
   return {
     ...merged,
     uuid: merged.uuid || current.uuid || run.uuid,
-    aliases: [...new Set([...current.aliases, ...run.aliases])],
+    aliases: [
+      ...new Set([
+        ...current.aliases,
+        ...run.aliases,
+        ...runKeys(current.uuid, current.build),
+        ...runKeys(run.uuid, run.build),
+      ]),
+    ],
   };
 }
 

@@ -21,6 +21,8 @@ interface RequestOptions {
   body?: JsonObject;
   files?: FileUpload[];
   signal?: AbortSignal;
+  // Only storage downloads may leave api.bitbucket.org; API JSON fails closed.
+  followRedirects?: boolean;
 }
 
 // An HTTP failure with the status and Retry-After metadata a long-running
@@ -80,7 +82,7 @@ export interface StoredFile {
 // storage, and fetch drops Authorization on that cross-origin hop, so the API
 // token never reaches the storage host.
 export async function bitbucketFile(path: string): Promise<StoredFile> {
-  const { response, creds } = await openRequest(path);
+  const { response, creds } = await openRequest(path, { followRedirects: true });
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (!response.ok) {
     const payload = parseResponse(new TextDecoder().decode(bytes));
@@ -135,6 +137,7 @@ async function openRequest(
           ? { body: JSON.stringify(options.body) }
           : {}),
       ...(options.signal ? { signal: options.signal } : {}),
+      redirect: options.followRedirects ? "follow" : "error",
     });
   } catch {
     if (options.signal?.aborted) {
