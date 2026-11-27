@@ -33,6 +33,7 @@ type WatchReason =
   | "stopped"
   | "expired"
   | "unknown"
+  | "conflicting"
   | "pending"
   | "no-matching-pipeline"
   | "identity-unresolved"
@@ -56,6 +57,7 @@ interface SelectedPipeline {
   result: string;
   url?: string;
   createdOn: string;
+  conflict?: boolean;
 }
 
 // Stops the polling loop without losing the state gathered so far.
@@ -205,6 +207,7 @@ export async function watchPullRequest(
     // An unresolved target could belong to any selector, so no verdict taken
     // from the current selection is final.
     if (unresolvedIdentity()) return { reason: "identity-unresolved", terminal: false };
+    if (runs.some((run) => run.conflict)) return { reason: "conflicting", terminal: true };
     const results = runs.map((run) => run.result);
     if (results.includes("failed")) return { reason: "failed", terminal: true };
     if (results.includes("error")) return { reason: "error", terminal: true };
@@ -388,27 +391,10 @@ export async function watchPullRequest(
           continue;
         }
         const run = selectedPipeline(raw, target);
-        const best = pageBest.get(run.selector);
-        if (!best || isNewer(run, best)) pageBest.set(run.selector, run);
+        pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
-        const current = selected.get(selector);
-        if (!current) {
-          selected.set(selector, run);
-          continue;
-        }
-        const sameRun =
-          (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
-        // A repeated run must not regress: an active or older snapshot never
-        // replaces a completed observation of the same build.
-        if (sameRun) {
-          if (current.state === "completed" && run.state !== "completed") continue;
-          const progressed = current.state !== "completed" && run.state === "completed";
-          if (!progressed && Date.parse(run.createdOn) < Date.parse(current.createdOn)) continue;
-          selected.set(selector, run);
-          continue;
-        }
-        if (isNewer(run, current)) selected.set(selector, run);
+        selected.set(selector, mergeRun(selected.get(selector), run));
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -523,6 +509,26 @@ function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolea
   return candidate.build > current.build;
 }
 
+// Reconciles two observations of the same selector's run. created_on is the
+// run's creation time, not the time of the observed state, so terminal
+// snapshots of one build that disagree cannot be ordered and stay inconclusive.
+function mergeRun(current: SelectedPipeline | undefined, run: SelectedPipeline): SelectedPipeline {
+  if (!current) return run;
+  const sameRun = (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
+  if (!sameRun) return isNewer(run, current) ? run : current;
+  if (current.state === "completed" && run.state !== "completed") return current;
+  if (current.state !== "completed" && run.state === "completed") return run;
+  if (!run.result) return current;
+  if (!current.result) return run;
+  const delta = Date.parse(run.createdOn) - Date.parse(current.createdOn);
+  if (delta > 0) return run;
+  if (delta < 0) return current;
+  if (run.conflict || current.conflict || run.result !== current.result) {
+    return { ...current, conflict: true };
+  }
+  return run;
+}
+
 // Follows a pagination link without accepting one outside the Bitbucket API.
 function nextPage(next: string): { path: string; query: Record<string, string> } {
   let url: URL;
@@ -574,7 +580,12 @@ function kindFor(reason: WatchReason): ResultKind {
     reason === "unknown"
   )
     return "fail";
-  if (reason === "identity-unresolved" || reason === "unconfirmed" || reason === "pr-closed")
+  if (
+    reason === "identity-unresolved" ||
+    reason === "unconfirmed" ||
+    reason === "conflicting" ||
+    reason === "pr-closed"
+  )
     return "inconclusive";
   return "pending";
 }
@@ -612,6 +623,11 @@ function helpFor(reason: WatchReason, ctx: RepoContext): string[] {
     ];
   if (reason === "pr-closed")
     return ["The pull request left open state before a terminal pipeline result was confirmed"];
+  if (reason === "conflicting")
+    return [
+      "Bitbucket returned conflicting results for the same build, so no single result can be confirmed",
+      "Inspect that run in Bitbucket before treating CI as passed",
+    ];
   if (reason === "unconfirmed")
     return [
       "The deadline arrived before this head's pipelines were fully listed or its result rechecked",

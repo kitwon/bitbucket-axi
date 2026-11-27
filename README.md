@@ -80,7 +80,7 @@ When omitted, `bitbucket-axi` scans git remotes for a `bitbucket.org` repository
 
 Run `bitbucket-axi --help` or `bitbucket-axi <command> --help` for the complete, concise flag reference.
 
-`pr watch` selects only native `pipeline_pullrequest_target` runs whose full commit hash and pull request ID match the watched PR. It follows head changes, keeps the newest run per pipeline selector, and rechecks the head before reporting a terminal result. Progress goes to stderr; one result goes to stdout. Exit codes: `0` passed, `1` failed/error/stopped/expired/unknown, `3` inconclusive (PR closed, a plausible target missing its PR identity, or a result left unconfirmed at the deadline), `8` still active, no matching pipeline, or rate limited at the deadline, `130` interrupted.
+`pr watch` selects only native `pipeline_pullrequest_target` runs whose full commit hash and pull request ID match the watched PR. It follows head changes, keeps the newest run per pipeline selector, and rechecks the head before reporting a terminal result. Progress goes to stderr; one result goes to stdout. Exit codes: `0` passed, `1` failed/error/stopped/expired/unknown, `3` inconclusive (PR closed, a plausible target missing its PR identity, a result left unconfirmed at the deadline, or conflicting results for one build), `8` still active, no matching pipeline, or rate limited at the deadline, `130` interrupted.
 
 ## Git over HTTPS (optional)
 

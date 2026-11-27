@@ -1468,6 +1468,49 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 4803, result: "failed" }]);
   });
 
+  it("stays inconclusive when terminal snapshots of one build disagree", async () => {
+    const at = "2026-01-01T10:00:00Z";
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const snapshot = pipeline(4901, {
+          createdOn: at,
+          ...(pipelineCalls === 1 ? { result: "FAILED" } : {}),
+        });
+        return response(page([snapshot]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4901, result: "failed" }]);
+  });
+
+  it("stays inconclusive when one page repeats a build with another result", async () => {
+    const at = "2026-01-01T10:00:00Z";
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        return response(
+          page([pipeline(5001, { createdOn: at, result: "FAILED" }), pipeline(5001, { createdOn: at })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
   it("resolves an abbreviated head in the fork source repository", async () => {
     const requested: string[] = [];
     serve((url) => {
