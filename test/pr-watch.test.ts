@@ -374,7 +374,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("failed");
     expect(outcome.output.source).toMatchObject({ commit: FULL_B });
     expect(outcome.output.pipelines).toMatchObject([{ build: 2302, result: "failed" }]);
-    expect(prCalls).toBe(6);
+    expect(prCalls).toBe(5);
   });
 
   it("returns the verdict established on the head that then closed", async () => {
@@ -1331,6 +1331,98 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.reason).toBe("unconfirmed");
     expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("returns to polling without scanning when confirmation sees a new head", async () => {
+    const scanned: string[] = [];
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ hash: prCalls === 1 ? RAW : RAW_B }));
+      }
+      if (url.pathname.includes("/commit/"))
+        return response({ hash: url.pathname.endsWith(RAW_B) ? FULL_B : FULL });
+      if (isPipelineRequest(url)) {
+        const sha = url.searchParams.get("target.commit.hash");
+        scanned.push(sha ?? "");
+        // Bitbucket rejects a pipeline listing without a commit filter.
+        if (!sha) return response({ error: { message: "Invalid commit hash" } }, 400);
+        return sha === FULL_B
+          ? response(page([pipeline(4301, { hash: FULL_B })]))
+          : response(page([pipeline(4302, { hash: FULL, result: "FAILED" })]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(scanned).not.toContain("");
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([{ build: 4301 }]);
+  });
+
+  it("drops a selected run once a later scan identifies it as another PR", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(page([pipeline(4401, { prId: pipelineCalls === 1 ? 42 : 43 })]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("does not let a stale page replace a completed run with an active one", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          pipelineCalls === 1
+            ? page([pipeline(4501, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" })])
+            : page([pipeline(4501, { state: "IN_PROGRESS", createdOn: "2026-01-01T10:00:00Z" })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+  });
+
+  it("keeps a newer failure when an older success repeats the same build", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          pipelineCalls === 1
+            ? page([pipeline(4601, { result: "FAILED", createdOn: "2026-01-01T11:00:00Z" })])
+            : page([pipeline(4601, { result: "SUCCESSFUL", createdOn: "2026-01-01T10:00:00Z" })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
   });
 
   it("resolves an abbreviated head in the fork source repository", async () => {

@@ -251,6 +251,7 @@ export async function watchPullRequest(
   }> => {
     const head = rawHead;
     const before = applyPr(object(await request(prPath)));
+    if (rawHead !== head) return { state: before, changed: true, reason: undefined };
     scanned = false;
     await listPipelines(request, ctx, id, fullHead);
     scanned = true;
@@ -357,16 +358,39 @@ export async function watchPullRequest(
           continue;
         }
         forgetUnidentified(keys);
-        if (classification === "ignore") continue;
+        if (classification === "ignore") {
+          const uuid = text(raw, "uuid");
+          const build = number(raw, "build_number");
+          for (const [selector, current] of selected) {
+            if ((!!uuid && current.uuid === uuid) || (build !== undefined && current.build === build)) {
+              selected.delete(selector);
+              printedStates.delete(selector);
+            }
+          }
+          continue;
+        }
         const run = selectedPipeline(raw, target);
         const best = pageBest.get(run.selector);
         if (!best || isNewer(run, best)) pageBest.set(run.selector, run);
       }
       for (const [selector, run] of pageBest) {
         const current = selected.get(selector);
+        if (!current) {
+          selected.set(selector, run);
+          continue;
+        }
         const sameRun =
-          (!!current?.uuid && current.uuid === run.uuid) || current?.build === run.build;
-        if (!current || sameRun || isNewer(run, current)) selected.set(selector, run);
+          (!!current.uuid && current.uuid === run.uuid) || current.build === run.build;
+        // A repeated run must not regress: an active or older snapshot never
+        // replaces a completed observation of the same build.
+        if (sameRun) {
+          if (current.state === "completed" && run.state !== "completed") continue;
+          if (!isNewer(run, current) && !(run.state === "completed" && current.state !== "completed"))
+            continue;
+          selected.set(selector, run);
+          continue;
+        }
+        if (isNewer(run, current)) selected.set(selector, run);
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
