@@ -1729,24 +1729,114 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toEqual([]);
   });
 
-  it("resolves a partial snapshot of a selected run as the same run", async () => {
+  it("keeps a selected run's uuid when a snapshot omits it, so a later exclusion still evicts it", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
       if (isPipelineRequest(url)) {
         pipelineCalls++;
+        // Another selector stays active until the excluded snapshot arrives, so
+        // the pass cannot be confirmed before the alias is exercised.
+        const deploy = pipeline(7102, {
+          selector: { type: "custom", pattern: "deploy" },
+          state: pipelineCalls < 3 ? "IN_PROGRESS" : "COMPLETED",
+        });
         const keyless: Record<string, unknown> = pipeline(7101);
         delete keyless["uuid"];
-        const active: Record<string, unknown> = pipeline(7101, { state: "IN_PROGRESS" });
-        delete active["uuid"];
-        const aliasOnly: Record<string, unknown> = pipeline(7101, { prId: 43 });
-        delete aliasOnly["build_number"];
-        if (pipelineCalls === 1) return response(page([keyless]));
-        if (pipelineCalls === 2) return response(page([pipeline(7101, { prId: null })]));
-        if (pipelineCalls === 3) return response(page([active]));
-        if (pipelineCalls === 4) return response(page([aliasOnly]));
-        return response(page([]));
+        if (pipelineCalls === 1) return response(page([pipeline(7101), deploy]));
+        if (pipelineCalls === 2) return response(page([keyless, deploy]));
+        if (pipelineCalls === 3) {
+          const aliasOnly: Record<string, unknown> = pipeline(7101, { prId: 43 });
+          delete aliasOnly["build_number"];
+          return response(page([keyless, deploy, aliasOnly]));
+        }
+        return response(page([keyless, deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([{ selector: "custom:deploy", build: 7102 }]);
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+  });
+
+  it("keeps a known custom run out of the default selector when a snapshot drops its identity", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(7402, {
+          createdOn: "2026-01-01T12:00:00Z",
+          selector: { type: "custom", pattern: "deploy" },
+        });
+        const failed = pipeline(7401, { result: "FAILED", createdOn: "2026-01-01T10:00:00Z" });
+        if (pipelineCalls === 1) return response(page([deploy, failed]));
+        const partial = pipeline(7402, { prId: null, createdOn: "2026-01-01T12:00:00Z" });
+        delete (partial as Record<string, unknown>)["uuid"];
+        delete (partial.target as Record<string, unknown>)["selector"];
+        return response(page([partial, failed]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 7402 },
+      { selector: "default", build: 7401, result: "failed" },
+    ]);
+  });
+
+  it("reconciles a known run observed again without build, ordering or state fields", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        const deploy = pipeline(7502, {
+          selector: { type: "custom", pattern: "deploy" },
+          state: pipelineCalls < 3 ? "IN_PROGRESS" : "COMPLETED",
+        });
+        const uuidOnly: Record<string, unknown> = pipeline(7501);
+        delete uuidOnly["build_number"];
+        delete uuidOnly["created_on"];
+        delete uuidOnly["state"];
+        if (pipelineCalls === 1) return response(page([pipeline(7501), deploy]));
+        if (pipelineCalls === 2) return response(page([uuidOnly, deploy]));
+        return response(page([pipeline(7501), deploy]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 7502, state: "completed" },
+      { selector: "default", build: 7501, state: "completed", uuid: "{uuid-7501}" },
+    ]);
+  });
+
+  it("resolves a partial duplicate listed after the identified run on the same page", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        const partial: Record<string, unknown> = pipeline(7601, { prId: null });
+        delete partial["build_number"];
+        delete partial["created_on"];
+        return response(page([pipeline(7601), partial]));
       }
       return undefined;
     });
@@ -1755,6 +1845,55 @@ describe("pr watch", () => {
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.reason).toBe("success");
+    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+  });
+
+  it("keeps a gap when only an older fresh candidate hides the retained run and is then excluded", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    let scan = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        const pageTwo = url.searchParams.get("page") === "2";
+        if (!pageTwo) scan++;
+        const deploy = (build: number, hour: string, extra: PipelineOptions = {}) =>
+          pipeline(build, {
+            createdOn: `2026-01-01T${hour}:00:00Z`,
+            selector: { type: "custom", pattern: "deploy" },
+            ...extra,
+          });
+        const retained = pipeline(7702, { createdOn: "2026-01-01T12:00:00Z" });
+        if (scan === 1)
+          return response(page([retained, deploy(7701, "11", { state: "IN_PROGRESS" })]));
+        if (scan === 2) {
+          if (pageTwo) return response(page([deploy(7703, "13")]));
+          return response(page([
+            retained,
+            deploy(7701, "11", { state: "IN_PROGRESS" }),
+            deploy(7701, "11", { prId: 43 }),
+          ], next));
+        }
+        if (scan === 3) {
+          if (pageTwo) return response(page([deploy(7699, "10", { prId: 43 })]));
+          return response(page([retained, deploy(7699, "10")], next));
+        }
+        return response(page([]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 7703 },
+      { selector: "default", build: 7702 },
+    ]);
   });
 
   it("treats a partial duplicate of a selected run as the same run", async () => {

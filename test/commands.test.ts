@@ -278,6 +278,17 @@ describe("Bitbucket commands", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("follows Bitbucket's storage redirect for downloads reads only", async () => {
+    fetchMock.mockResolvedValue(response({ ok: true }));
+    await apiCommand(["/repositories/{workspace}/{repo}/downloads/shot.png"], ctx);
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("follow");
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(response({ id: 42 }));
+    await apiCommand(["/repositories/{workspace}/{repo}/pullrequests/42"], ctx);
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("error");
+  });
+
   it("sends PR description updates as PUT JSON with the stored API credential", async () => {
     fetchMock
       .mockResolvedValueOnce(response({ id: 42, description: "Updated safely" }))

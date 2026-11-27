@@ -40,6 +40,7 @@ export class BitbucketHttpError extends AxiError {
 }
 
 const API_ROOT = "https://api.bitbucket.org/2.0/";
+const DOWNLOADS_READ_RE = /^repositories\/[^/]+\/[^/]+\/downloads\/[^/]+$/;
 
 export function basicAuthHeader(email: string, token: string): string {
   return `Basic ${Buffer.from(`${email}:${token}`).toString("base64")}`;
@@ -115,6 +116,12 @@ async function openRequest(
       "Use a path such as `/repositories/{workspace}/{repo}`",
     ]);
   }
+  // A Downloads read answers 302 to storage; every other API request fails
+  // closed rather than re-sending the token somewhere else.
+  const followRedirects =
+    options.followRedirects ??
+    (DOWNLOADS_READ_RE.test(normalized) &&
+      ["GET", "HEAD"].includes((options.method ?? "GET").toUpperCase()));
   for (const [key, value] of Object.entries(options.query ?? {})) {
     if (value !== undefined) url.searchParams.set(key, String(value));
   }
@@ -137,7 +144,7 @@ async function openRequest(
           ? { body: JSON.stringify(options.body) }
           : {}),
       ...(options.signal ? { signal: options.signal } : {}),
-      redirect: options.followRedirects ? "follow" : "error",
+      redirect: followRedirects ? "follow" : "error",
     });
   } catch {
     if (options.signal?.aborted) {

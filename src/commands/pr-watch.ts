@@ -369,23 +369,28 @@ export async function watchPullRequest(
     // stale page cannot hide a failing run and turn a pass into a false one.
     const gapsBeforeScan = new Set(exclusionGaps);
     const scanCandidates = new Map<string, SelectedPipeline>();
-    const scanSurvivors = new Map<string, SelectedPipeline>();
-    // A partial entry that repeats an identity already selected for this head
-    // is the same run, not a new unattributable target.
-    const knownRun = (keys: string[]): SelectedPipeline | undefined => {
-      for (const run of [...selected.values(), ...scanCandidates.values()])
-        if (keys.some((key) => identityKeysOf(run).includes(key))) return run;
+    const matchesKeys = (run: SelectedPipeline, keys: string[]): boolean =>
+      keys.some((key) => identityKeysOf(run).includes(key));
+    // A partial entry that repeats an identity already selected for this head,
+    // or listed earlier on this page, is the same run, not a new
+    // unattributable target.
+    const knownRun = (
+      keys: string[],
+      page: Map<string, SelectedPipeline>,
+    ): SelectedPipeline | undefined => {
+      for (const run of [...selected.values(), ...scanCandidates.values(), ...page.values()])
+        if (matchesKeys(run, keys)) return run;
       return undefined;
     };
     const excludeRun = (keys: string[], page: Map<string, SelectedPipeline>): void => {
       for (const key of keys) excluded.add(key);
       for (const [selector, candidate] of scanCandidates) {
-        if (keys.some((key) => identityKeysOf(candidate).includes(key))) scanCandidates.delete(selector);
+        if (matchesKeys(candidate, keys)) scanCandidates.delete(selector);
       }
       for (const map of [selected, page]) {
         for (const [selector, current] of map) {
+          if (!matchesKeys(current, keys)) continue;
           const known = identityKeysOf(current);
-          if (!keys.some((key) => known.includes(key))) continue;
           for (const key of known) excluded.add(key);
           map.delete(selector);
           printedStates.delete(selector);
@@ -415,37 +420,33 @@ export async function watchPullRequest(
         const raw = value;
         const target = value["target"];
         const keys = identityKeys(raw);
-        const known = knownRun(keys);
+        const known = knownRun(keys, pageBest);
         const classification = classifyPipeline(target, sha, prId);
         const identity = [...new Set([...keys, ...(known ? identityKeysOf(known) : [])])];
         if (identity.some((key) => excluded.has(key))) {
           excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
           continue;
         }
-        if (classification === "unidentified") {
-          if (known) {
-            const run = { ...selectedPipeline(raw, target), aliases: identity };
-            pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
-            continue;
-          }
-          if (keys.length === 0) unkeyedUnidentified = true;
-          else rememberUnidentified(keys);
-          continue;
-        }
         if (classification === "ignore") {
           excludeRun([...identity, ...takeUnidentified(identity)], pageBest);
           continue;
         }
+        if (classification === "unidentified" && !known) {
+          if (keys.length === 0) unkeyedUnidentified = true;
+          else rememberUnidentified(keys);
+          continue;
+        }
         const resolved = takeUnidentified(identity);
-        const run = { ...selectedPipeline(raw, target), aliases: [...new Set([...identity, ...resolved])] };
+        const run = {
+          ...selectedPipeline(raw, target, known),
+          aliases: [...new Set([...identity, ...resolved])],
+        };
         pageBest.set(run.selector, mergeRun(pageBest.get(run.selector), run));
       }
       for (const [selector, run] of pageBest) {
         if (identityKeysOf(run).some((key) => excluded.has(key))) continue;
-        const merged = mergeRun(selected.get(selector), run);
-        selected.set(selector, merged);
-        scanCandidates.set(selector, merged);
-        scanSurvivors.set(selector, merged);
+        selected.set(selector, mergeRun(selected.get(selector), run));
+        scanCandidates.set(selector, mergeRun(scanCandidates.get(selector), run));
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -461,7 +462,7 @@ export async function watchPullRequest(
       ({ path, query } = nextPage(next, listPath));
     }
     for (const selector of gapsBeforeScan) {
-      const survivor = scanSurvivors.get(selector);
+      const survivor = scanCandidates.get(selector);
       if (survivor && !identityKeysOf(survivor).some((key) => excluded.has(key)))
         exclusionGaps.delete(selector);
     }
@@ -518,17 +519,25 @@ function classifyPipeline(
   return "match";
 }
 
-function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline {
-  const createdOn = text(raw, "created_on");
-  const build = number(raw, "build_number");
-  if (build === undefined || Number.isNaN(Date.parse(createdOn))) throw incompleteEntry();
+// A snapshot of a known run may omit fields the run already reported; the
+// known observation supplies them so a partial duplicate keeps that run's
+// selector, ordering and state.
+function selectedPipeline(
+  raw: JsonObject,
+  target: JsonObject,
+  known?: SelectedPipeline,
+): SelectedPipeline {
+  const createdOn = text(raw, "created_on") || known?.createdOn;
+  const build = number(raw, "build_number") ?? known?.build;
+  if (build === undefined || !createdOn || Number.isNaN(Date.parse(createdOn)))
+    throw incompleteEntry();
   return {
-    selector: selectorOf(target),
+    selector: selectorOf(target, known),
     build,
-    uuid: text(raw, "uuid"),
-    state: (nestedText(raw, "state", "name") || "unknown").toLowerCase(),
-    result: nestedText(raw, "state", "result", "name").toLowerCase(),
-    url: nestedText(raw, "links", "html", "href") || undefined,
+    uuid: text(raw, "uuid") || known?.uuid || "",
+    state: (nestedText(raw, "state", "name") || known?.state || "unknown").toLowerCase(),
+    result: nestedText(raw, "state", "result", "name").toLowerCase() || known?.result || "",
+    url: nestedText(raw, "links", "html", "href") || known?.url,
     createdOn,
     aliases: [],
   };
@@ -549,13 +558,16 @@ function runKeys(uuid: string, build: number | undefined): string[] {
   return keys;
 }
 
-function selectorOf(target: JsonObject): string {
+function selectorOf(target: JsonObject, known?: SelectedPipeline): string {
   const selector = target["selector"];
-  if (selector === undefined || selector === null) return "default";
+  if (selector === undefined || selector === null) return known?.selector ?? "default";
   if (!isObject(selector)) throw incompleteEntry();
   const type = text(selector, "type");
   const pattern = text(selector, "pattern") || text(selector, "name");
-  if (!type || !pattern) throw incompleteEntry();
+  if (!type || !pattern) {
+    if (known) return known.selector;
+    throw incompleteEntry();
+  }
   return `${type}:${pattern}`;
 }
 
