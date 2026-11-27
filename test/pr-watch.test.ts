@@ -194,7 +194,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines).toHaveLength(1);
@@ -210,7 +210,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 15 });
 
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.result).toBe("inconclusive");
@@ -350,26 +350,31 @@ describe("pr watch", () => {
     expect(pipelineCalls).toBe(2);
   });
 
-  it("does not report the old head's pipelines when confirmation observes a new head", async () => {
+  it("reports the new head's own result instead of the old head's pass", async () => {
     let prCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) {
         prCalls++;
         return response(prPayload({ hash: prCalls === 1 ? RAW : RAW_B }));
       }
-      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
-      if (isPipelineRequest(url)) return response(page([pipeline(2301)]));
+      if (url.pathname.includes("/commit/"))
+        return response({ hash: url.pathname.endsWith(RAW_B) ? FULL_B : FULL });
+      if (isPipelineRequest(url)) {
+        const sha = url.searchParams.get("target.commit.hash");
+        return sha === FULL_B
+          ? response(page([pipeline(2302, { hash: FULL_B, result: "FAILED" })]))
+          : response(page([pipeline(2301)]));
+      }
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(3);
-    expect(outcome.output.result).toBe("inconclusive");
-    expect(outcome.output.reason).toBe("unconfirmed");
-    expect(outcome.output.source).toMatchObject({ commit: RAW_B });
-    expect(outcome.output.pipelines).toEqual([]);
-    expect(prCalls).toBe(2);
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.source).toMatchObject({ commit: FULL_B });
+    expect(outcome.output.pipelines).toMatchObject([{ build: 2302, result: "failed" }]);
+    expect(prCalls).toBe(4);
   });
 
   it("returns the verdict established on the head that then closed", async () => {
@@ -384,7 +389,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch();
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.result).toBe("pass");
@@ -709,7 +714,7 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("unconfirmed");
   });
 
-  it("turns a stalled single-round request into an inconclusive result", async () => {
+  it("turns a stalled request into an inconclusive result at the deadline", async () => {
     vi.useFakeTimers();
     try {
       fetchMock.mockImplementation((input, init) => {
@@ -720,8 +725,8 @@ describe("pr watch", () => {
         });
       });
 
-      const pending = watch({ timeoutSeconds: 0 });
-      await vi.advanceTimersByTimeAsync(30_000);
+      const pending = watch({ timeoutSeconds: 5 });
+      await vi.advanceTimersByTimeAsync(5_000);
       const { outcome } = await pending;
 
       expect(outcome.exitCode).toBe(3);
@@ -772,7 +777,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(exitCode);
     expect(outcome.output.result).toBe("fail");
@@ -821,7 +826,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 15 });
 
     expect(outcome.exitCode).toBe(8);
     expect(outcome.output.result).toBe("pending");
@@ -946,7 +951,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines).toMatchObject([{ build: 1301 }]);
@@ -968,7 +973,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines).toMatchObject([{ build: 3001 }]);
@@ -991,7 +996,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    await expect(watch({ timeoutSeconds: 0 })).rejects.toThrow("incomplete pipeline page");
+    await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline page");
   });
 
   it("rejects a pagination link that is not a URL", async () => {
@@ -1002,7 +1007,61 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    await expect(watch({ timeoutSeconds: 0 })).rejects.toThrow("invalid pagination link");
+    await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("invalid pagination link");
+  });
+
+  it("rejects a pagination link that repeats", async () => {
+    const next =
+      "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
+      `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([], next));
+      return undefined;
+    });
+
+    await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("repeating pagination link");
+  });
+
+  it("rejects a malformed pipeline entry instead of passing", async () => {
+    const malformed = [
+      null,
+      {
+        uuid: "{uuid-3302}",
+        build_number: 3302,
+        state: { name: "COMPLETED", result: { name: "FAILED" } },
+      },
+    ];
+    for (const entry of malformed) {
+      serve((url) => {
+        if (isPrRequest(url)) return response(prPayload());
+        if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+        if (isPipelineRequest(url)) return response(page([pipeline(3301), entry]));
+        return undefined;
+      });
+
+      await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline entry");
+    }
+  });
+
+  it("orders runs by parsed timestamps rather than string order", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(3200, { createdOn: "2026-01-01T10:00:00.100Z", result: "FAILED" }),
+          pipeline(3201, { createdOn: "2026-01-01T10:00:00Z" }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.output.reason).toBe("failed");
+    expect(outcome.output.pipelines).toMatchObject([{ build: 3200, result: "failed" }]);
   });
 
   it("does not report no matching pipeline when a later poll stops before listing", async () => {
@@ -1039,7 +1098,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 0 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.source).toMatchObject({ repository: "acme/fork", commit: FULL });
@@ -1057,7 +1116,7 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const output = await prCommand(["watch", "42", "--timeout", "0"], ctx);
+    const output = await prCommand(["watch", "42", "--timeout", "60"], ctx);
 
     expect(output.result).toBe("pass");
     expect(process.exitCode).toBeUndefined();
@@ -1067,8 +1126,11 @@ describe("pr watch", () => {
     await expect(prCommand(["watch", "42", "--interval", "abc"], ctx)).rejects.toThrow(
       "--interval must be an integer from 1 to 300",
     );
+    await expect(prCommand(["watch", "42", "--timeout", "0"], ctx)).rejects.toThrow(
+      "--timeout must be an integer from 1 to 86400",
+    );
     await expect(prCommand(["watch", "42", "--timeout", "86401"], ctx)).rejects.toThrow(
-      "--timeout must be an integer from 0 to 86400",
+      "--timeout must be an integer from 1 to 86400",
     );
     expect(fetchMock).not.toHaveBeenCalled();
   });

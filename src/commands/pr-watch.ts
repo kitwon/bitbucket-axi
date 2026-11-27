@@ -11,8 +11,6 @@ import { compact, nestedText, number, object, repoHint, repoPath, text } from ".
 
 const PAGE_SIZE = 100;
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
-// A `--timeout 0` single round still needs a bound on its own requests.
-const SINGLE_ROUND_REQUEST_TIMEOUT_MS = 30_000;
 
 export interface WatchOptions {
   intervalSeconds: number;
@@ -100,17 +98,14 @@ export async function watchPullRequest(
   // unidentified target; a run without a reliable key never can.
   const unresolvedIdentity = (): boolean => unidentified.size > 0 || unkeyedUnidentified;
 
-  // Keeps requests inside the watch deadline (except a --timeout 0 round,
-  // which gets one bounded request budget instead of waiting).
+  // Keeps every request inside the one watch deadline.
   const request = async (
     path: string,
     query?: Record<string, string | number | undefined>,
   ): Promise<Json> => {
     for (;;) {
       if (options.signal?.aborted) throw new EndWatch("interrupted");
-      const budget = options.timeoutSeconds === 0
-        ? SINGLE_ROUND_REQUEST_TIMEOUT_MS
-        : deadline - now();
+      const budget = deadline - now();
       if (budget <= 0) throw new EndWatch(deadlineReason());
       const controller = new AbortController();
       const cancel = () => controller.abort();
@@ -122,7 +117,7 @@ export async function watchPullRequest(
         if (options.signal?.aborted) throw new EndWatch("interrupted");
         if (controller.signal.aborted) throw new EndWatch(deadlineReason());
         if (!(error instanceof BitbucketHttpError) || error.status !== 429) {
-          if (options.timeoutSeconds > 0 && now() >= deadline) throw new EndWatch(deadlineReason());
+          if (now() >= deadline) throw new EndWatch(deadlineReason());
           throw error;
         }
         const wait = Math.max(1, error.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS);
@@ -274,7 +269,7 @@ export async function watchPullRequest(
   } catch (error) {
     if (error instanceof EndWatch) return finish(error.reason);
     if (options.signal?.aborted) return finish("interrupted");
-    if (options.timeoutSeconds > 0 && now() >= deadline) return finish(deadlineReason());
+    if (now() >= deadline) return finish(deadlineReason());
     throw error;
   }
 
@@ -293,6 +288,7 @@ export async function watchPullRequest(
       sort: "-created_on",
       "target.commit.hash": sha,
     };
+    const followed = new Set<string>();
     for (;;) {
       const payload = object(await doRequest(path, query));
       const values = payload["values"];
@@ -303,9 +299,15 @@ export async function watchPullRequest(
       }
       const pageBest = new Map<string, SelectedPipeline>();
       for (const value of values) {
-        const raw = object(value);
+        if (!isObject(value) || !isObject(value["target"])) {
+          throw new AxiError("Bitbucket returned an incomplete pipeline entry", "API_ERROR", [
+            "The watch cannot confirm this commit's pipelines from an entry without a target",
+          ]);
+        }
+        const raw = value;
+        const target = value["target"];
         const identity = pipelineIdentity(raw);
-        const classification = classifyPipeline(raw, sha, prId);
+        const classification = classifyPipeline(target, sha, prId);
         if (classification === "ignore") {
           if (identity) unidentified.delete(identity);
           continue;
@@ -316,7 +318,7 @@ export async function watchPullRequest(
           continue;
         }
         if (identity) unidentified.delete(identity);
-        const run = selectedPipeline(raw);
+        const run = selectedPipeline(raw, target);
         const best = pageBest.get(run.selector);
         if (!best || isNewer(run, best)) pageBest.set(run.selector, run);
       }
@@ -332,6 +334,12 @@ export async function watchPullRequest(
       if (typeof next !== "string") {
         throw new AxiError("Bitbucket returned an invalid pagination link", "API_ERROR");
       }
+      if (followed.has(next)) {
+        throw new AxiError("Bitbucket returned a repeating pagination link", "API_ERROR", [
+          "The watch stopped following pages that repeat the same link",
+        ]);
+      }
+      followed.add(next);
       ({ path, query } = nextPage(next));
     }
     for (const [selector, run] of selected) {
@@ -371,12 +379,11 @@ async function resolveHead(
 // produce a verdict. A PR target that lost its commit hash or PR id is
 // plausible but unattributable: it is counted and can never yield a pass.
 function classifyPipeline(
-  raw: JsonObject,
+  target: JsonObject,
   sha: string,
   prId: number,
 ): "match" | "unidentified" | "ignore" {
-  const target = isObject(raw["target"]) ? raw["target"] : undefined;
-  if (!target || text(target, "type") !== "pipeline_pullrequest_target") return "ignore";
+  if (text(target, "type") !== "pipeline_pullrequest_target") return "ignore";
   const hash = nestedText(target, "commit", "hash").toLowerCase();
   if (hash && hash !== sha) return "ignore";
   const prRef = isObject(target["pullrequest"]) ? target["pullrequest"] : undefined;
@@ -386,8 +393,7 @@ function classifyPipeline(
   return "match";
 }
 
-function selectedPipeline(raw: JsonObject): SelectedPipeline {
-  const target = isObject(raw["target"]) ? raw["target"] : undefined;
+function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline {
   return {
     selector: selectorOf(target),
     build: number(raw, "build_number"),
@@ -406,8 +412,8 @@ function pipelineIdentity(raw: JsonObject): string | undefined {
   return build === undefined ? undefined : `build-${build}`;
 }
 
-function selectorOf(target: JsonObject | undefined): string {
-  const selector = target && isObject(target["selector"]) ? target["selector"] : undefined;
+function selectorOf(target: JsonObject): string {
+  const selector = isObject(target["selector"]) ? target["selector"] : undefined;
   if (!selector) return "default";
   const type = text(selector, "type") || "custom";
   const pattern = text(selector, "pattern") || text(selector, "name");
@@ -415,8 +421,10 @@ function selectorOf(target: JsonObject | undefined): string {
 }
 
 function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolean {
-  if (candidate.createdOn && current.createdOn && candidate.createdOn !== current.createdOn)
-    return candidate.createdOn > current.createdOn;
+  const candidateTime = Date.parse(candidate.createdOn);
+  const currentTime = Date.parse(current.createdOn);
+  if (!Number.isNaN(candidateTime) && !Number.isNaN(currentTime) && candidateTime !== currentTime)
+    return candidateTime > currentTime;
   return (candidate.build ?? -1) > (current.build ?? -1);
 }
 

@@ -20,7 +20,7 @@ flags{view}:
 flags{create}:
   --title <text>, --source <branch>, --destination <branch>, --body <text> | --body-file <path>, --close-source, -R/--repo <workspace/repo>
 flags{watch}:
-  --interval <seconds 1-300> (default 10), --timeout <seconds 0-86400> (default 1800; 0 runs one polling round), -R/--repo <workspace/repo>
+  --interval <seconds 1-300> (default 10), --timeout <seconds 1-86400> (default 1800), -R/--repo <workspace/repo>
 notes[4]:
   --body and --body-file are mutually exclusive. The file is read as UTF-8, with its Markdown and trailing newline unchanged.
   --body is checked before it is sent: every Downloads image it references must exist under its exact URL name.
@@ -54,7 +54,7 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
   exactPositionals(parsed, 1, "bitbucket-axi pr watch <id>");
   const id = positiveId(parsed.positionals[0]!, "pull request id");
   const interval = boundedInt(stringFlag(parsed, "--interval"), "--interval", 1, 300, 10);
-  const timeout = boundedInt(stringFlag(parsed, "--timeout"), "--timeout", 0, 86400, 1800);
+  const timeout = boundedInt(stringFlag(parsed, "--timeout"), "--timeout", 1, 86400, 1800);
   const controller = new AbortController();
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
