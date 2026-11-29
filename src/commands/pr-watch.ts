@@ -89,6 +89,8 @@ export async function watchPullRequest(
 
   let selected: SelectedPipeline | undefined;
   let selectedSelector = options.selector ?? "";
+  // Identity keys this head's records were seen with under a foreign target.
+  const foreign = new Set<string>();
   let availableSelectors: string[] = [];
   const resolvedHeads = new Map<string, string>();
   let printedLabel = "";
@@ -250,6 +252,7 @@ export async function watchPullRequest(
       incomplete = false;
       coverageGap = false;
       selectionLost = false;
+      foreign.clear();
       scanned = false;
       printedLabel = "";
       progress(
@@ -377,7 +380,6 @@ export async function watchPullRequest(
     // Each complete scan replaces the selection, so a rerun replaces the run it
     // supersedes and an omitted run cannot keep a stale verdict alive.
     const runs: SelectedPipeline[] = [];
-    const excluded: { build: number | undefined; uuid: string }[] = [];
     let ambiguousCount = 0;
     let observedUnresolved = false;
     let gap = false;
@@ -412,7 +414,10 @@ export async function watchPullRequest(
           continue;
         }
         if (classification === "ignore") {
-          excluded.push({ build: number(value, "build_number"), uuid: text(value, "uuid") });
+          const build = number(value, "build_number");
+          const uuid = text(value, "uuid");
+          if (build !== undefined) foreign.add(`b${build}`);
+          if (uuid) foreign.add(`u${uuid}`);
           continue;
         }
         const run = selectedPipeline(value, target);
@@ -474,8 +479,10 @@ export async function watchPullRequest(
         throw new EndWatch("selector-required");
       }
       // An automatically chosen selector has to come from a complete scan, or a
-      // later selector could be missed without ever asking the caller.
+      // later selector could be missed without ever asking the caller. Runs read
+      // before the unreadable page stay evidence this head cannot pass on.
       if (gap || fresh.size === 0) {
+        if (gap && fresh.size > 0) incomplete = true;
         selected = undefined;
         printedLabel = "";
         return;
@@ -498,15 +505,20 @@ export async function watchPullRequest(
       printedLabel = "";
       return;
     }
-    for (const run of [...byBuild.values(), selected]) {
-      for (const record of excluded) {
-        if (
-          (record.build !== undefined && record.build === run.build) ||
-          (!!record.uuid && record.uuid === run.uuid)
-        )
-          conflictBuilds.add(run.build);
-      }
+    for (const run of byBuild.values()) {
+      if (foreign.has(`b${run.build}`) || (!!run.uuid && foreign.has(`u${run.uuid}`)))
+        conflictBuilds.add(run.build);
     }
+    // A confirmation that no longer states the result cannot inherit the one it
+    // is supposed to confirm.
+    if (
+      candidate &&
+      before &&
+      candidate.build === before.build &&
+      before.result &&
+      !candidate.result
+    )
+      conflictBuilds.add(candidate.build);
     if (conflictBuilds.has(selected.build)) selected = { ...selected, conflict: true };
     if (before && sameRun(before, selected)) selected = mergeRun(before, selected);
     const label = `${selected.build} ${selected.state}${selected.result ? `/${selected.result}` : ""}`;

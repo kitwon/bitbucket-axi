@@ -1996,4 +1996,70 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7601 });
   });
+
+  it("keeps the runs a partially read scan saw from passing", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response({ pagelen: 100 });
+        pipelineCalls++;
+        if (pipelineCalls === 1)
+          return response(
+            page(
+              [pipeline(8002, { state: "FAILED", result: "FAILED" })],
+              "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines?page=2",
+            ),
+          );
+        return response(page([pipeline(8001)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+  });
+
+  it("does not confirm a result the fresh scan no longer states", async () => {
+    const completed = pipeline(8101);
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([completed]));
+        return response(page([{ ...completed, state: { name: "COMPLETED" } }]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("keeps a foreign identity seen on an earlier scan", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page([pipeline(8201, pipelineCalls === 1 ? { prId: 43 } : {})]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
 });
