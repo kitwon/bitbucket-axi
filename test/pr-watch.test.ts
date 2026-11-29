@@ -1704,4 +1704,135 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("no-matching-pipeline");
     expect(progress.some((line) => line.includes("in acme/fork"))).toBe(true);
   });
+
+  it("keeps an incomplete confirmation scan from ever passing", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response({ pagelen: 100 });
+        pipelineCalls++;
+        if (pipelineCalls === 2)
+          return response(
+            page(
+              [pipeline(5001, { result: "FAILED" })],
+              "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines?page=2",
+            ),
+          );
+        return response(page([pipeline(5000)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+  });
+
+  it("keeps a known run identity when a later snapshot omits its uuid", async () => {
+    let pipelineCalls = 0;
+    const snapshot = (state: string, uuid: string) => {
+      const run = pipeline(6001, state === "IN_PROGRESS" ? { state } : {});
+      run.uuid = uuid;
+      return run;
+    };
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 1) return response(page([snapshot("IN_PROGRESS", "{uuid-a}")]));
+        if (pipelineCalls === 2) return response(page([snapshot("COMPLETED", "")]));
+        return response(page([snapshot("COMPLETED", "{uuid-b}")]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("keeps a completed build from reverting to active during confirmation", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page([pipeline(7001, pipelineCalls === 1 ? {} : { state: "IN_PROGRESS" })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("stays inconclusive when a selected run stops being listed", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(page(pipelineCalls === 1 ? [pipeline(8001, { state: "IN_PROGRESS" })] : []));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 8001 });
+  });
+
+  it("refuses to resolve the head in the destination when the source repository is unreadable", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) {
+        const pr = prPayload();
+        (pr.source as { repository?: unknown }).repository = undefined;
+        return response(pr);
+      }
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(9001)]));
+      return undefined;
+    });
+
+    await expect(watch({ timeoutSeconds: 30 })).rejects.toThrow("incomplete pull request");
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("/2.0/repositories/acme/widgets/commit/"),
+      expect.anything(),
+    );
+  });
+
+  it("never selects a pipeline selector type outside the documented interface", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([pipeline(9101, { selector: { type: "tags", pattern: "v1" } })]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.pipelines).toEqual([]);
+  });
+
+  it("rejects a selector form outside the documented interface", async () => {
+    await expect(
+      prCommand(["watch", "42", "--selector", "tags:v1"], ctx),
+    ).rejects.toThrow("invalid --selector: tags:v1");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

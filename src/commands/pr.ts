@@ -55,6 +55,11 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
   const id = positiveId(parsed.positionals[0]!, "pull request id");
   const interval = boundedInt(stringFlag(parsed, "--interval"), "--interval", 1, 300, 10);
   const timeout = boundedInt(stringFlag(parsed, "--timeout"), "--timeout", 1, 86400, 1800);
+  const selector = stringFlag(parsed, "--selector");
+  if (selector !== undefined && selector !== "default" && !/^(?:branch|custom):.+$/.test(selector))
+    throw new AxiError(`invalid --selector: ${selector}`, "VALIDATION_ERROR", [
+      "Use default, branch:<pattern>, or custom:<pattern>",
+    ]);
   const controller = new AbortController();
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
@@ -62,7 +67,7 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
     const outcome = await watchPullRequest(ctx, id, {
       intervalSeconds: interval,
       timeoutSeconds: timeout,
-      selector: stringFlag(parsed, "--selector") || undefined,
+      selector,
       signal: controller.signal,
     });
     if (outcome.exitCode !== 0) process.exitCode = outcome.exitCode;

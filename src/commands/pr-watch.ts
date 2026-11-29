@@ -145,10 +145,12 @@ export async function watchPullRequest(
   };
 
   const deadlineReason = (): WatchReason => {
+    if (selected?.conflict) return "conflicting";
+    if (incomplete) return "unconfirmed";
     if (selected && selected.state !== "completed")
       return isActiveState(selected.state) ? "pending" : "unconfirmed";
     if (ambiguous > 0) return "identity-unresolved";
-    if (incomplete || !scanned) return "unconfirmed";
+    if (!scanned) return "unconfirmed";
     return selected ? "unconfirmed" : "no-matching-pipeline";
   };
 
@@ -196,6 +198,8 @@ export async function watchPullRequest(
   };
 
   const evaluate = (): Evaluation => {
+    if (selected?.conflict) return { reason: "conflicting", terminal: true };
+    if (incomplete) return { reason: "unconfirmed", terminal: false };
     if (selected && selected.state !== "completed")
       return {
         reason: isActiveState(selected.state) ? "pending" : "unconfirmed",
@@ -204,8 +208,6 @@ export async function watchPullRequest(
     // An incomplete target could belong to any selector, so no verdict taken
     // from this scan is final.
     if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
-    if (incomplete) return { reason: "unconfirmed", terminal: false };
-    if (selected?.conflict) return { reason: "conflicting", terminal: true };
     const result = selected?.result;
     if (result === "failed") return { reason: "failed", terminal: true };
     if (result === "error") return { reason: "error", terminal: true };
@@ -221,9 +223,10 @@ export async function watchPullRequest(
   // previous head before anything reads the selection.
   const applyPr = (pr: JsonObject): string => {
     const state = text(pr, "state").toUpperCase();
-    if (!PR_STATES.has(state)) {
+    const repo = nestedText(pr, "source", "repository", "full_name");
+    if (!PR_STATES.has(state) || !repo) {
       throw new AxiError("Bitbucket returned an incomplete pull request", "API_ERROR", [
-        "The pull request state cannot be read, so the watch cannot tell whether it is still open",
+        "The pull request state or source repository cannot be read, so the watch cannot prove which commit it is watching",
       ]);
     }
     const raw = nestedText(pr, "source", "commit", "hash").toLowerCase();
@@ -233,7 +236,6 @@ export async function watchPullRequest(
       ]);
     }
     prUrl = nestedText(pr, "links", "html", "href") || prUrl;
-    const repo = nestedText(pr, "source", "repository", "full_name") || ctx.nwo;
     if (raw !== rawHead || repo !== sourceRepo) {
       if (rawHead) progress(`head changed from ${rawHead} to ${raw} in ${repo}`);
       rawHead = raw;
@@ -428,7 +430,7 @@ export async function watchPullRequest(
     // Evidence seen on an earlier scan of this head stays unresolved: a later
     // scan that no longer lists it cannot prove what it was.
     ambiguous = Math.max(ambiguous, ambiguousCount);
-    incomplete = incompleteScan;
+    if (incompleteScan) incomplete = true;
 
     const conflictBuilds = new Set<number>();
     const byBuild = new Map<number, SelectedPipeline>();
@@ -468,6 +470,13 @@ export async function watchPullRequest(
       selected = entries[0]?.[1];
     }
     if (!selected) {
+      // A selected run that a later scan no longer lists cannot be proven to
+      // have vanished, so its evidence keeps the head from passing.
+      if (lastRun) {
+        selected = lastRun;
+        selectedSelector = lastRun.selector;
+        incomplete = true;
+      }
       printedLabel = "";
       return;
     }
@@ -564,7 +573,8 @@ function selectorOf(target: JsonObject): string | undefined {
   const pattern = text(selector, "pattern") || text(selector, "name");
   if (!pattern) return undefined;
   if (type === "branches") return `branch:${pattern}`;
-  return `${type}:${pattern}`;
+  if (type === "custom") return `custom:${pattern}`;
+  return undefined;
 }
 
 function isActiveState(state: string): boolean {
@@ -583,23 +593,28 @@ function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolea
 }
 
 // Two snapshots of one run that disagree cannot prove one verdict. A run may
-// only move forward across scans, so a terminal/active difference is
-// contradictory only within one scan.
+// only move forward across scans, so active-to-completed is progress while a
+// completed-to-active reversal is contradictory at any distance.
 function contradicts(a: SelectedPipeline, b: SelectedPipeline, sameScan = false): boolean {
   if (a.build !== b.build) return true;
   if (!!a.uuid && !!b.uuid && a.uuid !== b.uuid) return true;
   if (a.selector !== b.selector) return true;
   if (a.createdOn !== b.createdOn) return true;
   if (sameScan && (a.state === "completed") !== (b.state === "completed")) return true;
+  if (a.state === "completed" && b.state !== "completed") return true;
   return !!a.result && !!b.result && a.result !== b.result;
 }
 
 function preferSnapshot(current: SelectedPipeline, run: SelectedPipeline): SelectedPipeline {
-  if (run.state === "completed" && run.result) return run;
-  if (current.state === "completed" && current.result) return current;
-  if (run.state === "completed") return run;
-  if (current.state === "completed") return current;
-  return run;
+  let preferred: SelectedPipeline;
+  if (run.state === "completed" && run.result) preferred = run;
+  else if (current.state === "completed" && current.result) preferred = current;
+  else if (run.state === "completed") preferred = run;
+  else if (current.state === "completed") preferred = current;
+  else preferred = run;
+  if (preferred.uuid) return preferred;
+  const learned = current.uuid || run.uuid;
+  return learned ? { ...preferred, uuid: learned } : preferred;
 }
 
 // created_on is the run's creation time, not the time of the observed state, so
