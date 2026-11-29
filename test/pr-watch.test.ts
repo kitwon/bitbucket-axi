@@ -245,41 +245,54 @@ describe("pr watch", () => {
     expect(progress.some((line) => line.includes("build 302 (default): completed/successful"))).toBe(true);
   });
 
-  it("keeps watching an active selector so a newer rerun can replace an earlier failure", async () => {
+  it("rechecks a failure and follows a newer attempt on the same head", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
       if (isPipelineRequest(url)) {
         pipelineCalls++;
-        const custom = pipeline(1602, {
-          state: pipelineCalls === 1 ? "IN_PROGRESS" : "COMPLETED",
-          selector: { type: "custom", pattern: "deploy" },
-        });
-        if (pipelineCalls === 1) return response(page([pipeline(1601, { result: "FAILED" }), custom]));
         const rerun = pipeline(1603, {
           createdOn: "2026-01-01T11:00:00Z",
-          state: pipelineCalls === 2 ? "IN_PROGRESS" : "COMPLETED",
+          state: pipelineCalls >= 4 ? "COMPLETED" : "IN_PROGRESS",
         });
-        return response(page([pipeline(1601, { result: "FAILED" }), custom, rerun]));
+        if (pipelineCalls === 1) return response(page([pipeline(1601, { result: "FAILED" })]));
+        return response(page([pipeline(1601, { result: "FAILED" }), rerun]));
       }
       return undefined;
     });
 
-    const { outcome, progress } = await watch({ timeoutSeconds: 60 });
+    const { outcome } = await watch({ timeoutSeconds: 60 });
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.result).toBe("pass");
     expect(outcome.output.reason).toBe("success");
-    expect(pipelineCalls).toBe(4);
     expect(outcome.output.pipelines).toMatchObject([
-      { selector: "custom:deploy", build: 1602, state: "completed" },
       { selector: "default", build: 1603, state: "completed", result: "successful" },
     ]);
-    expect(progress.some((line) => line.includes("build 1602 (custom:deploy): in_progress"))).toBe(true);
   });
 
-  it("times out as pending with per-run states when a selector stays active after a failure", async () => {
+  it("watches the selector named by --selector", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(1611, { result: "FAILED" }),
+          pipeline(1612, { selector: { type: "custom", pattern: "deploy" } }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 15, selector: "custom:deploy" });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([
+      { selector: "custom:deploy", build: 1612, state: "completed" },
+    ]);
+  });
+
+  it("times out as pending when the selected selector stays active after a failure", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
@@ -294,14 +307,13 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 15 });
+    const { outcome } = await watch({ timeoutSeconds: 15, selector: "custom:deploy" });
 
     expect(outcome.exitCode).toBe(8);
     expect(outcome.output.result).toBe("pending");
     expect(outcome.output.reason).toBe("pending");
     expect(outcome.output.pipelines).toMatchObject([
       { selector: "custom:deploy", build: 1702, state: "paused" },
-      { selector: "default", build: 1701, state: "completed", result: "error" },
     ]);
   });
 
@@ -676,7 +688,7 @@ describe("pr watch", () => {
     }
   });
 
-  it("requires every selected selector to finish before passing", async () => {
+  it("asks for a selector when several qualify instead of guessing", async () => {
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
@@ -693,13 +705,13 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 25 });
 
-    expect(outcome.exitCode).toBe(8);
-    expect(outcome.output.result).toBe("pending");
-    expect(outcome.output.reason).toBe("pending");
-    expect(outcome.output.pipelines).toMatchObject([
-      { selector: "custom:deploy", build: 502, state: "in_progress" },
-      { selector: "default", build: 501 },
-    ]);
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("selector-required");
+    expect(outcome.output.pipelines).toEqual([]);
+    expect(outcome.output.help).toEqual(
+      expect.arrayContaining([expect.stringContaining("--selector")]),
+    );
   });
 
   it.each([
@@ -1298,16 +1310,16 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 4301 }]);
   });
 
-  it("updates a nonterminal run's state while keeping a completed run completed", async () => {
+  it("updates the selected run's state while it stays active", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
       if (url.pathname.includes("/commit/")) return response({ hash: FULL });
       if (isPipelineRequest(url)) {
         pipelineCalls++;
-        const active = pipeline(6201, { state: pipelineCalls === 1 ? "PENDING" : "IN_PROGRESS" });
-        const other = pipeline(6202, { selector: { type: "custom", pattern: "deploy" } });
-        return response(page([active, other]));
+        return response(page([
+          pipeline(6201, { state: pipelineCalls === 1 ? "PENDING" : "IN_PROGRESS" }),
+        ]));
       }
       return undefined;
     });
@@ -1316,11 +1328,10 @@ describe("pr watch", () => {
 
     expect(outcome.exitCode).toBe(8);
     expect(outcome.output.pipelines).toMatchObject([
-      { selector: "custom:deploy", build: 6202, state: "completed" },
       { selector: "default", build: 6201, state: "in_progress" },
     ]);
-    expect(progress.some((line) => line.includes("build 6201 (default): pending"))).toBe(true);
-    expect(progress.some((line) => line.includes("build 6201 (default): in_progress"))).toBe(true);
+    expect(progress.some((line) => line.includes("watching build 6201 (default): pending"))).toBe(true);
+    expect(progress.some((line) => line.includes("watching build 6201 (default): in_progress"))).toBe(true);
   });
 
   it("carries an unidentified run's build alias into exclusion", async () => {

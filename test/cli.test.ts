@@ -43,7 +43,7 @@ describe("CLI", () => {
     expect(output).toContain("--body-file <path>");
     expect(output).toContain("read back and must exactly equal");
     expect(output).toContain("list, view <id>, create, watch <id>");
-    expect(output).toContain("pr watch 42 --interval 10 --timeout 1800");
+    expect(output).toContain("pr watch 42 --selector default --interval 10 --timeout 1800");
     expect(output).toContain("0 passed, 1 failed/error/stopped/expired/unknown, 3 inconclusive");
     expect(output).toContain("8 still active");
     expect(output).toContain("130 interrupted");

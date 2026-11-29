@@ -16,6 +16,7 @@ const PR_STATES = new Set(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]);
 export interface WatchOptions {
   intervalSeconds: number;
   timeoutSeconds: number;
+  selector?: string;
   signal?: AbortSignal;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -35,6 +36,7 @@ type WatchReason =
   | "expired"
   | "unknown"
   | "conflicting"
+  | "selector-required"
   | "pending"
   | "no-matching-pipeline"
   | "identity-unresolved"
@@ -68,10 +70,11 @@ class EndWatch extends Error {
   }
 }
 
-// Watches the source commit of one pull request and reports the native
-// Bitbucket Pipelines attached to that exact pull request and commit. Each
-// scan selects the newest run per selector; a rerun replaces the run it
-// supersedes, and a new head starts a fresh selection.
+// Watches one pipeline selector on the source commit of one pull request.
+// Each scan selects the newest run for that selector; a rerun replaces the run
+// it supersedes, and a new head starts a fresh selection. When several
+// selectors qualify and the caller gave no --selector, the watch asks for one
+// instead of guessing.
 export async function watchPullRequest(
   ctx: RepoContext,
   id: number,
@@ -83,9 +86,11 @@ export async function watchPullRequest(
   const deadline = now() + options.timeoutSeconds * 1000;
   const prPath = `${repoPath(ctx)}/pullrequests/${id}`;
 
-  const selected = new Map<string, SelectedPipeline>();
+  let selected: SelectedPipeline | undefined;
+  let selectedSelector = options.selector ?? "";
+  let availableSelectors: string[] = [];
   const resolvedHeads = new Map<string, string>();
-  const printedStates = new Map<string, string>();
+  let printedLabel = "";
   let rawHead = "";
   let fullHead = "";
   let sourceRepo = ctx.nwo;
@@ -137,28 +142,27 @@ export async function watchPullRequest(
   };
 
   const deadlineReason = (): WatchReason => {
-    const runs = [...selected.values()];
-    if (runs.some((run) => run.state !== "completed")) return "pending";
+    if (selected && selected.state !== "completed") return "pending";
     if (ambiguous > 0) return "identity-unresolved";
     if (!scanned) return "unconfirmed";
-    return runs.length === 0 ? "no-matching-pipeline" : "unconfirmed";
+    return selected ? "unconfirmed" : "no-matching-pipeline";
   };
 
   const finish = (reason: WatchReason): WatchOutcome => {
     const kind = kindFor(reason);
-    const help = helpFor(reason, ctx);
-    const pipelines = [...selected.values()]
-      .sort((a, b) => a.selector.localeCompare(b.selector))
-      .map((run) =>
-        compact({
-          selector: run.selector,
-          build: run.build,
-          uuid: run.uuid,
-          state: run.state,
-          result: run.result || undefined,
-          url: run.url,
-        }),
-      );
+    const help = helpFor(reason, ctx, availableSelectors);
+    const pipelines = selected
+      ? [
+          compact({
+            selector: selectedSelector || options.selector,
+            build: selected.build,
+            uuid: selected.uuid,
+            state: selected.state,
+            result: selected.result || undefined,
+            url: selected.url,
+          }),
+        ]
+      : [];
     const output: JsonObject = {
       pull_request: compact({
         id,
@@ -180,21 +184,20 @@ export async function watchPullRequest(
   };
 
   const evaluate = (): Evaluation => {
-    const runs = [...selected.values()];
-    if (runs.some((run) => run.state !== "completed"))
+    if (selected && selected.state !== "completed")
       return { reason: "pending", terminal: false };
     // An incomplete target could belong to any selector, so no verdict taken
     // from this scan is final.
     if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
-    if (runs.some((run) => run.conflict)) return { reason: "conflicting", terminal: true };
-    const results = runs.map((run) => run.result);
-    if (results.includes("failed")) return { reason: "failed", terminal: true };
-    if (results.includes("error")) return { reason: "error", terminal: true };
-    if (results.includes("stopped")) return { reason: "stopped", terminal: true };
-    if (results.includes("expired")) return { reason: "expired", terminal: true };
-    if (results.some((result) => result !== "successful"))
-      return { reason: "unknown", terminal: true };
-    if (runs.length === 0) return { reason: "no-matching-pipeline", terminal: false };
+    if (selected?.conflict) return { reason: "conflicting", terminal: true };
+    const result = selected?.result;
+    if (result === "failed") return { reason: "failed", terminal: true };
+    if (result === "error") return { reason: "error", terminal: true };
+    if (result === "stopped") return { reason: "stopped", terminal: true };
+    if (result === "expired") return { reason: "expired", terminal: true };
+    if (!selected) return { reason: "no-matching-pipeline", terminal: false };
+    if (!result) return { reason: "unconfirmed", terminal: false };
+    if (result !== "successful") return { reason: "unknown", terminal: true };
     return { reason: "success", terminal: true };
   };
 
@@ -218,10 +221,12 @@ export async function watchPullRequest(
       if (rawHead) progress(`head changed from ${rawHead} to ${raw}`);
       rawHead = raw;
       fullHead = "";
-      selected.clear();
+      selected = undefined;
+      selectedSelector = options.selector ?? "";
+      availableSelectors = [];
       ambiguous = 0;
       scanned = false;
-      printedStates.clear();
+      printedLabel = "";
       progress(
         `head ${raw}${nestedText(pr, "source", "branch", "name") ? ` on ${nestedText(pr, "source", "branch", "name")}` : ""}`,
       );
@@ -233,10 +238,9 @@ export async function watchPullRequest(
   };
 
   const selectionSignature = (): string =>
-    [...selected.entries()]
-      .map(([selector, run]) => `${selector}:${run.build}:${run.state}:${run.result}`)
-      .sort()
-      .join("|");
+    selected
+      ? `${selectedSelector}:${selected.build}:${selected.state}:${selected.result}:${selected.conflict ? "conflict" : ""}`
+      : "";
 
   // Reads the PR again, relists this head's pipelines, then reads the PR a
   // final time. Callers use it to confirm a terminal scan before returning it.
@@ -395,15 +399,29 @@ export async function watchPullRequest(
       followed.add(next);
       ({ path, query } = nextPage(next, listPath));
     }
-    selected.clear();
-    for (const [selector, run] of fresh) selected.set(selector, run);
+    availableSelectors = [...fresh.keys()].sort();
     ambiguous = ambiguousCount;
-    for (const [selector, run] of selected) {
-      const label = `${run.build} ${run.state}${run.result ? `/${run.result}` : ""}`;
-      if (printedStates.get(selector) === label) continue;
-      printedStates.set(selector, label);
-      progress(`build ${run.build} (${selector}): ${run.state}${run.result ? `/${run.result}` : ""}`);
+    if (options.selector) {
+      selectedSelector = options.selector;
+      selected = fresh.get(options.selector);
+    } else if (fresh.size > 1) {
+      selected = undefined;
+      throw new EndWatch("selector-required");
+    } else {
+      const entries = [...fresh.entries()];
+      selectedSelector = entries[0]?.[0] ?? "";
+      selected = entries[0]?.[1];
     }
+    if (!selected) {
+      printedLabel = "";
+      return;
+    }
+    const label = `${selected.build} ${selected.state}${selected.result ? `/${selected.result}` : ""}`;
+    if (label === printedLabel) return;
+    printedLabel = label;
+    progress(
+      `watching build ${selected.build} (${selectedSelector}): ${selected.state}${selected.result ? `/${selected.result}` : ""}`,
+    );
   }
 }
 
@@ -429,6 +447,11 @@ async function resolveHead(
     ]);
   }
   cache.set(rawHead, full);
+  if (full !== rawHead && !full.startsWith(rawHead)) {
+    throw new AxiError(`resolved commit ${full} does not match ${rawHead}`, "API_ERROR", [
+      `Bitbucket returned a commit hash outside ${sourceRepo}`,
+    ]);
+  }
   if (full !== rawHead) progress(`resolved ${rawHead} to ${full} in ${sourceRepo}`);
   return full;
 }
@@ -566,6 +589,7 @@ function kindFor(reason: WatchReason): ResultKind {
     reason === "identity-unresolved" ||
     reason === "unconfirmed" ||
     reason === "conflicting" ||
+    reason === "selector-required" ||
     reason === "pr-closed"
   )
     return "inconclusive";
@@ -581,8 +605,13 @@ function exitCodeFor(reason: WatchReason, kind: ResultKind): number {
   return 3;
 }
 
-function helpFor(reason: WatchReason, ctx: RepoContext): string[] {
+function helpFor(reason: WatchReason, ctx: RepoContext, selectors: string[]): string[] {
   const hint = repoHint(ctx);
+  if (reason === "selector-required")
+    return [
+      `Several pipeline selectors qualify: ${selectors.join(", ")}`,
+      `Rerun with \`bitbucket-axi pr watch <id> --selector <name>${hint}\` to watch one`,
+    ];
   if (
     reason === "failed" ||
     reason === "error" ||

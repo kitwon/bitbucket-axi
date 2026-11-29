@@ -20,17 +20,17 @@ flags{view}:
 flags{create}:
   --title <text>, --source <branch>, --destination <branch>, --body <text> | --body-file <path>, --close-source, -R/--repo <workspace/repo>
 flags{watch}:
-  --interval <seconds 1-300> (default 10), --timeout <seconds 1-86400> (default 1800), -R/--repo <workspace/repo>
+  --interval <seconds 1-300> (default 10), --timeout <seconds 1-86400> (default 1800), --selector <default|branch:<pattern>|custom:<pattern>>, -R/--repo <workspace/repo>
 notes[4]:
   --body and --body-file are mutually exclusive. The file is read as UTF-8, with its Markdown and trailing newline unchanged.
   --body is checked before it is sent: every Downloads image it references must exist under its exact URL name.
   The saved description is read back and must exactly equal the input; serialized {description: ...} envelopes are rejected before sending.
-  watch follows the pull request head and reports native Pipelines attached to this exact pull request and commit, printing each selected build with its selector; a failed run is reread and relisted before a verdict. Progress goes to stderr; the final result goes to stdout. Exit codes: 0 passed, 1 failed/error/stopped/expired/unknown, 3 inconclusive (PR closed, unidentified target, unconfirmed or conflicting result), 8 still active, no matching pipeline, or rate limited at the deadline, 130 interrupted.
+  watch follows the pull request head and reports one native pipeline for it, printing the selected build with its selector; when several selectors qualify it lists them and asks for --selector instead of guessing; a failed or stopped run is reread and relisted before a verdict. Progress goes to stderr; the final result goes to stdout. Exit codes: 0 passed, 1 failed/error/stopped/expired/unknown, 3 inconclusive (PR closed, unidentified target, several selectors, unconfirmed or conflicting result), 8 still active, no matching pipeline, or rate limited at the deadline, 130 interrupted.
 examples[4]:
   bitbucket-axi pr list --state open
   bitbucket-axi pr view 42 --full
   bitbucket-axi pr create --title "Fix auth" --source fix/auth --destination main
-  bitbucket-axi pr watch 42 --interval 10 --timeout 1800
+  bitbucket-axi pr watch 42 --selector default --interval 10 --timeout 1800
 `;
 
 const PR_LIST_FIELDS = new Set(["source", "destination", "created", "url", "draft", "comments"]);
@@ -48,7 +48,7 @@ export async function prCommand(args: string[], ctx?: RepoContext): Promise<Reco
 async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
   const parsed = parseArgs(
     args,
-    [{ name: "--interval" }, { name: "--timeout" }],
+    [{ name: "--interval" }, { name: "--timeout" }, { name: "--selector" }],
     "bitbucket-axi pr watch",
   );
   exactPositionals(parsed, 1, "bitbucket-axi pr watch <id>");
@@ -62,6 +62,7 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
     const outcome = await watchPullRequest(ctx, id, {
       intervalSeconds: interval,
       timeoutSeconds: timeout,
+      selector: stringFlag(parsed, "--selector") || undefined,
       signal: controller.signal,
     });
     if (outcome.exitCode !== 0) process.exitCode = outcome.exitCode;
