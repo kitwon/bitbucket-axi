@@ -12,6 +12,7 @@ import { compact, nestedText, number, object, repoHint, repoPath, text } from ".
 const PAGE_SIZE = 100;
 const DEFAULT_RETRY_AFTER_SECONDS = 30;
 const PR_STATES = new Set(["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]);
+const ACTIVE_STATES = new Set(["pending", "in_progress", "paused", "halted"]);
 
 export interface WatchOptions {
   intervalSeconds: number;
@@ -97,9 +98,11 @@ export async function watchPullRequest(
   let headBranch = "";
   let prState = "";
   let prUrl = "";
-  // A plausible PR pipeline on this commit that omitted its commit hash or PR
-  // id cannot be confirmed or excluded, so it must never yield a pass.
+  // A plausible PR pipeline on this commit that omitted its commit hash, PR id
+  // or selector cannot be confirmed or excluded, so it must never yield a pass.
   let ambiguous = 0;
+  let incomplete = false;
+  let lastRun: SelectedPipeline | undefined;
   let scanned = false;
   let polls = 0;
 
@@ -142,10 +145,19 @@ export async function watchPullRequest(
   };
 
   const deadlineReason = (): WatchReason => {
-    if (selected && selected.state !== "completed") return "pending";
+    if (selected && selected.state !== "completed")
+      return isActiveState(selected.state) ? "pending" : "unconfirmed";
     if (ambiguous > 0) return "identity-unresolved";
-    if (!scanned) return "unconfirmed";
+    if (incomplete || !scanned) return "unconfirmed";
     return selected ? "unconfirmed" : "no-matching-pipeline";
+  };
+
+  // Paces a retry inside the one deadline instead of looping on requests.
+  const pause = async (): Promise<void> => {
+    const remaining = deadline - now();
+    if (remaining <= 0) throw new EndWatch(deadlineReason());
+    await sleep(Math.max(0, Math.min(options.intervalSeconds * 1000, remaining)), options.signal);
+    if (options.signal?.aborted) throw new EndWatch("interrupted");
   };
 
   const finish = (reason: WatchReason): WatchOutcome => {
@@ -185,10 +197,14 @@ export async function watchPullRequest(
 
   const evaluate = (): Evaluation => {
     if (selected && selected.state !== "completed")
-      return { reason: "pending", terminal: false };
+      return {
+        reason: isActiveState(selected.state) ? "pending" : "unconfirmed",
+        terminal: false,
+      };
     // An incomplete target could belong to any selector, so no verdict taken
     // from this scan is final.
     if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
+    if (incomplete) return { reason: "unconfirmed", terminal: false };
     if (selected?.conflict) return { reason: "conflicting", terminal: true };
     const result = selected?.result;
     if (result === "failed") return { reason: "failed", terminal: true };
@@ -217,14 +233,18 @@ export async function watchPullRequest(
       ]);
     }
     prUrl = nestedText(pr, "links", "html", "href") || prUrl;
-    if (raw !== rawHead) {
-      if (rawHead) progress(`head changed from ${rawHead} to ${raw}`);
+    const repo = nestedText(pr, "source", "repository", "full_name") || ctx.nwo;
+    if (raw !== rawHead || repo !== sourceRepo) {
+      if (rawHead) progress(`head changed from ${rawHead} to ${raw} in ${repo}`);
       rawHead = raw;
+      sourceRepo = repo;
       fullHead = "";
       selected = undefined;
       selectedSelector = options.selector ?? "";
       availableSelectors = [];
       ambiguous = 0;
+      incomplete = false;
+      lastRun = undefined;
       scanned = false;
       printedLabel = "";
       progress(
@@ -232,14 +252,13 @@ export async function watchPullRequest(
       );
     }
     prState = state;
-    sourceRepo = nestedText(pr, "source", "repository", "full_name") || ctx.nwo;
     headBranch = nestedText(pr, "source", "branch", "name") || headBranch;
     return state;
   };
 
   const selectionSignature = (): string =>
     selected
-      ? `${selectedSelector}:${selected.build}:${selected.state}:${selected.result}:${selected.conflict ? "conflict" : ""}`
+      ? `${selectedSelector}:${selected.build}:${selected.uuid}:${selected.createdOn}:${selected.state}:${selected.result}:${selected.conflict ? "conflict" : ""}`
       : "";
 
   // Reads the PR again, relists this head's pipelines, then reads the PR a
@@ -255,6 +274,8 @@ export async function watchPullRequest(
     if (rawHead !== head)
       return { state: before, changed: true, reselected: false, reason: undefined };
     const signature = selectionSignature();
+    if (!fullHead)
+      fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
     scanned = false;
     await listPipelines(request, ctx, id, fullHead);
     scanned = true;
@@ -284,16 +305,18 @@ export async function watchPullRequest(
       if (state !== "OPEN") {
         progress(`pull request is ${state.toLowerCase()}`);
         if (!evaluate().terminal) return finish("pr-closed");
-        const observed = await rescan();
-        if (observed.state === "OPEN") {
+        const closedScan = await rescan();
+        if (closedScan.state === "OPEN") {
           progress("pull request reopened; polling again");
+          await pause();
           continue;
         }
-        if (observed.reselected) {
+        if (closedScan.reselected) {
           progress("pipelines changed while confirming the result; polling again");
+          await pause();
           continue;
         }
-        return finish(observed.reason ?? "pr-closed");
+        return finish(closedScan.reason ?? "pr-closed");
       }
 
       fullHead = await resolveHead(request, progress, resolvedHeads, sourceRepo, rawHead);
@@ -304,19 +327,24 @@ export async function watchPullRequest(
       if (evaluation.terminal) {
         // A failure, stop or success is returned only after a fresh scan and a
         // final head read agree with the scan that produced it.
-        const observed = await rescan();
-        if (observed.changed) {
+        const confirmedScan = await rescan();
+        if (confirmedScan.changed) {
           progress("observations changed while confirming the result; polling again");
+          await pause();
           continue;
         }
-        if (observed.reselected) {
+        if (confirmedScan.reselected) {
           progress("pipelines changed while confirming the result; polling again");
+          await pause();
           continue;
         }
-        if (observed.state !== "OPEN") progress(`pull request is ${observed.state.toLowerCase()}`);
-        const confirmed = observed.reason ?? (observed.state === "OPEN" ? undefined : "pr-closed");
+        if (confirmedScan.state !== "OPEN")
+          progress(`pull request is ${confirmedScan.state.toLowerCase()}`);
+        const confirmed =
+          confirmedScan.reason ?? (confirmedScan.state === "OPEN" ? undefined : "pr-closed");
         if (!confirmed) {
           progress("pipelines changed while confirming the result; polling again");
+          await pause();
           continue;
         }
         if (confirmed !== "pr-closed") progress(`result ${confirmed}`);
@@ -343,9 +371,9 @@ export async function watchPullRequest(
   ): Promise<void> {
     // Each complete scan replaces the selection, so a rerun replaces the run it
     // supersedes and an omitted run cannot keep a stale verdict alive.
-    const fresh = new Map<string, SelectedPipeline>();
-    const conflicts = new Set<string>();
+    const runs: SelectedPipeline[] = [];
     let ambiguousCount = 0;
+    let incompleteScan = false;
     let path = `${repoPath(repo)}/pipelines`;
     const listPath = path;
     let query: Record<string, string | number | undefined> | undefined = {
@@ -358,33 +386,31 @@ export async function watchPullRequest(
       const payload = object(await doRequest(path, query));
       const values = payload["values"];
       if (!Array.isArray(values)) {
-        throw new AxiError("Bitbucket returned an incomplete pipeline page", "API_ERROR", [
-          "The watch cannot confirm this commit's pipelines from a page without a value list",
-        ]);
+        incompleteScan = true;
+        break;
       }
       for (const value of values) {
-        if (!isObject(value) || !isObject(value["target"])) throw incompleteEntry();
-        const raw = value;
+        if (!isObject(value) || !isObject(value["target"])) {
+          incompleteScan = true;
+          continue;
+        }
         const target = value["target"];
         const classification = classifyPipeline(target, sha, prId);
+        if (classification === "incomplete") {
+          incompleteScan = true;
+          continue;
+        }
         if (classification === "unidentified") {
           ambiguousCount++;
           continue;
         }
         if (classification === "ignore") continue;
-        const run = selectedPipeline(raw, target);
-        const current = fresh.get(run.selector);
-        if (!current) {
-          fresh.set(run.selector, run);
+        const run = selectedPipeline(value, target);
+        if (!run) {
+          incompleteScan = true;
           continue;
         }
-        const merged = mergeRun(current, run);
-        fresh.set(run.selector, merged);
-        if (merged.conflict) conflicts.add(run.selector);
-      }
-      for (const selector of conflicts) {
-        const run = fresh.get(selector);
-        if (run) fresh.set(selector, { ...run, conflict: true });
+        runs.push(run);
       }
       const next = payload["next"];
       if (next === undefined || next === null) break;
@@ -399,8 +425,37 @@ export async function watchPullRequest(
       followed.add(next);
       ({ path, query } = nextPage(next, listPath));
     }
+    // Evidence seen on an earlier scan of this head stays unresolved: a later
+    // scan that no longer lists it cannot prove what it was.
+    ambiguous = Math.max(ambiguous, ambiguousCount);
+    incomplete = incompleteScan;
+
+    const conflictBuilds = new Set<number>();
+    const byBuild = new Map<number, SelectedPipeline>();
+    const uuidOwner = new Map<string, number>();
+    for (const run of runs) {
+      const seen = byBuild.get(run.build);
+      if (seen) {
+        if (contradicts(seen, run, true)) conflictBuilds.add(run.build);
+        byBuild.set(run.build, preferSnapshot(seen, run));
+      } else {
+        byBuild.set(run.build, run);
+      }
+      if (!run.uuid) continue;
+      const owner = uuidOwner.get(run.uuid);
+      if (owner !== undefined && owner !== run.build) {
+        conflictBuilds.add(owner);
+        conflictBuilds.add(run.build);
+      } else {
+        uuidOwner.set(run.uuid, run.build);
+      }
+    }
+    const fresh = new Map<string, SelectedPipeline>();
+    for (const run of byBuild.values()) {
+      const current = fresh.get(run.selector);
+      if (!current || isNewer(run, current)) fresh.set(run.selector, run);
+    }
     availableSelectors = [...fresh.keys()].sort();
-    ambiguous = ambiguousCount;
     if (options.selector) {
       selectedSelector = options.selector;
       selected = fresh.get(options.selector);
@@ -416,6 +471,9 @@ export async function watchPullRequest(
       printedLabel = "";
       return;
     }
+    if (conflictBuilds.has(selected.build)) selected = { ...selected, conflict: true };
+    if (lastRun && sameRun(lastRun, selected)) selected = mergeRun(lastRun, selected);
+    lastRun = selected;
     const label = `${selected.build} ${selected.state}${selected.result ? `/${selected.result}` : ""}`;
     if (label === printedLabel) return;
     printedLabel = label;
@@ -435,7 +493,8 @@ async function resolveHead(
   rawHead: string,
 ): Promise<string> {
   if (/^[0-9a-f]{40}$/.test(rawHead)) return rawHead;
-  const cached = cache.get(rawHead);
+  const key = `${sourceRepo}:${rawHead}`;
+  const cached = cache.get(key);
   if (cached) return cached;
   const payload = object(
     await request(`${repoApiPath(sourceRepo)}/commit/${encodeURIComponent(rawHead)}`),
@@ -446,7 +505,7 @@ async function resolveHead(
       `Bitbucket did not return a full commit hash for ${sourceRepo}`,
     ]);
   }
-  cache.set(rawHead, full);
+  cache.set(`${sourceRepo}:${rawHead}`, full);
   if (full !== rawHead && !full.startsWith(rawHead)) {
     throw new AxiError(`resolved commit ${full} does not match ${rawHead}`, "API_ERROR", [
       `Bitbucket returned a commit hash outside ${sourceRepo}`,
@@ -457,32 +516,34 @@ async function resolveHead(
 }
 
 // Only native pull request pipeline targets for this exact commit and PR can
-// produce a verdict. A PR target that lost its commit hash or PR id is
+// produce a verdict. A PR target that lost its commit hash, PR id or selector is
 // plausible but unattributable: it is counted and can never yield a pass.
 function classifyPipeline(
   target: JsonObject,
   sha: string,
   prId: number,
-): "match" | "unidentified" | "ignore" {
+): "match" | "unidentified" | "ignore" | "incomplete" {
   const type = text(target, "type");
-  if (!type) throw incompleteEntry();
+  if (!type) return "incomplete";
   if (type !== "pipeline_pullrequest_target") return "ignore";
   const hash = nestedText(target, "commit", "hash").toLowerCase();
-  if (hash && hash !== sha) return "ignore";
+  // An abbreviated hash that prefixes the watched commit may be that commit.
+  if (hash && hash !== sha && !sha.startsWith(hash)) return "ignore";
   const prRef = isObject(target["pullrequest"]) ? target["pullrequest"] : undefined;
   const targetPr = prRef ? number(prRef, "id") : undefined;
   if (targetPr !== undefined && targetPr !== prId) return "ignore";
-  if (!hash || targetPr === undefined) return "unidentified";
+  if (hash !== sha || targetPr !== prId) return "unidentified";
   return "match";
 }
 
-function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline {
+function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline | undefined {
   const createdOn = text(raw, "created_on");
   const build = number(raw, "build_number");
-  if (!createdOn || Number.isNaN(Date.parse(createdOn)) || build === undefined)
-    throw incompleteEntry();
+  const selector = selectorOf(target);
+  if (!selector || !createdOn || Number.isNaN(Date.parse(createdOn)) || build === undefined)
+    return undefined;
   return {
-    selector: selectorOf(target),
+    selector,
     build,
     uuid: text(raw, "uuid"),
     state: (nestedText(raw, "state", "name") || "unknown").toLowerCase(),
@@ -492,20 +553,26 @@ function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline
   };
 }
 
-function selectorOf(target: JsonObject): string {
+// A default pull request pipeline reports the `pull-requests` selector, which is
+// the CLI's `default`; a run without a readable selector is missing evidence.
+function selectorOf(target: JsonObject): string | undefined {
   const selector = target["selector"];
-  if (selector === undefined || selector === null) return "default";
-  if (!isObject(selector)) throw incompleteEntry();
+  if (!isObject(selector)) return undefined;
   const type = text(selector, "type");
+  if (!type) return undefined;
+  if (type === "default" || type === "pull-requests") return "default";
   const pattern = text(selector, "pattern") || text(selector, "name");
-  if (!type || !pattern) throw incompleteEntry();
+  if (!pattern) return undefined;
+  if (type === "branches") return `branch:${pattern}`;
   return `${type}:${pattern}`;
 }
 
-function incompleteEntry(): AxiError {
-  return new AxiError("Bitbucket returned an incomplete pipeline entry", "API_ERROR", [
-    "The watch cannot confirm this commit's pipelines from an entry missing a target, selector or ordering field",
-  ]);
+function isActiveState(state: string): boolean {
+  return ACTIVE_STATES.has(state);
+}
+
+function sameRun(a: SelectedPipeline, b: SelectedPipeline): boolean {
+  return a.build === b.build || (!!a.uuid && a.uuid === b.uuid);
 }
 
 function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolean {
@@ -515,19 +582,33 @@ function isNewer(candidate: SelectedPipeline, current: SelectedPipeline): boolea
   return candidate.build > current.build;
 }
 
+// Two snapshots of one run that disagree cannot prove one verdict. A run may
+// only move forward across scans, so a terminal/active difference is
+// contradictory only within one scan.
+function contradicts(a: SelectedPipeline, b: SelectedPipeline, sameScan = false): boolean {
+  if (a.build !== b.build) return true;
+  if (!!a.uuid && !!b.uuid && a.uuid !== b.uuid) return true;
+  if (a.selector !== b.selector) return true;
+  if (a.createdOn !== b.createdOn) return true;
+  if (sameScan && (a.state === "completed") !== (b.state === "completed")) return true;
+  return !!a.result && !!b.result && a.result !== b.result;
+}
+
+function preferSnapshot(current: SelectedPipeline, run: SelectedPipeline): SelectedPipeline {
+  if (run.state === "completed" && run.result) return run;
+  if (current.state === "completed" && current.result) return current;
+  if (run.state === "completed") return run;
+  if (current.state === "completed") return current;
+  return run;
+}
+
 // created_on is the run's creation time, not the time of the observed state, so
 // terminal snapshots of one build that disagree stay inconclusive.
 function mergeRun(current: SelectedPipeline, run: SelectedPipeline): SelectedPipeline {
-  const sameRun = current.build === run.build || (!!current.uuid && current.uuid === run.uuid);
-  if (!sameRun) return isNewer(run, current) ? run : current;
-  if (current.state === "completed" && run.state !== "completed") return current;
-  if (run.state !== "completed") return run;
-  if (current.state !== "completed") return run;
-  if (!run.result) return current;
-  if (!current.result) return run;
-  if (current.conflict || run.conflict || run.result !== current.result)
-    return { ...current, conflict: true };
-  return run;
+  const merged = preferSnapshot(current, run);
+  if (current.conflict || run.conflict || contradicts(current, run))
+    return { ...merged, conflict: true };
+  return merged;
 }
 
 // Follows a pagination link only when it stays on this pipeline list.

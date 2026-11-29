@@ -62,7 +62,7 @@ function pipeline(build: number, options: PipelineOptions = {}) {
     target: {
       type: options.type ?? "pipeline_pullrequest_target",
       commit: { hash: options.hash ?? FULL },
-      ...(options.selector ? { selector: options.selector } : {}),
+      selector: options.selector ?? { type: "pull-requests", pattern: "**" },
       ...(options.prId === null ? {} : { pullrequest: { id: options.prId ?? 42 } }),
     },
     state: {
@@ -356,7 +356,7 @@ describe("pr watch", () => {
     }
   });
 
-  it("drops an unidentified run once a later poll reports its matching PR id", async () => {
+  it("keeps an unidentified run inconclusive even after a later poll reports its PR id", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -372,11 +372,10 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.result).toBe("pass");
-    expect(outcome.output.reason).toBe("success");
-    expect(outcome.output.unidentified_pipelines).toBeUndefined();
-    expect(pipelineCalls).toBe(3);
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
   it("reports the new head's own result instead of the old head's pass", async () => {
@@ -466,7 +465,7 @@ describe("pr watch", () => {
     });
   });
 
-  it("drops an unidentified run once a later poll conclusively excludes it", async () => {
+  it("keeps an unidentified run inconclusive even when a later poll excludes it", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -483,10 +482,10 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 60 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.result).toBe("pass");
-    expect(outcome.output.unidentified_pipelines).toBeUndefined();
-    expect(outcome.output.pipelines).toMatchObject([{ build: 2002, state: "completed" }]);
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
   it("keeps retrying a short Retry-After until the deadline instead of a fixed cap", async () => {
@@ -1047,7 +1046,7 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 3902, result: "failed" }]);
   });
 
-  it("clears an unidentified run when a later poll supplies its UUID", async () => {
+  it("keeps an unidentified run inconclusive after a later poll supplies its UUID", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1069,9 +1068,9 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 30 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.result).toBe("pass");
-    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
   it("resumes polling when the PR reopens during the confirmation scan", async () => {
@@ -1134,7 +1133,7 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 4102, result: "failed" }]);
   });
 
-  it("clears an unidentified run when a later poll identifies it by build only", async () => {
+  it("keeps an unidentified run inconclusive after a later poll identifies it by build", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1152,12 +1151,12 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 30 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.result).toBe("pass");
-    expect(outcome.output.unidentified_pipelines).toBeUndefined();
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
-  it("rejects a pipeline page without a value list instead of passing", async () => {
+  it("stays inconclusive when a pipeline page has no value list", async () => {
     const next =
       "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines" +
       `?pagelen=100&page=2&sort=-created_on&target.commit.hash=${FULL}`;
@@ -1171,7 +1170,11 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline page");
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
   });
 
   it("rejects a pagination link that is not a URL", async () => {
@@ -1199,7 +1202,7 @@ describe("pr watch", () => {
     await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("repeating pagination link");
   });
 
-  it("rejects a malformed pipeline entry instead of passing", async () => {
+  it("stays inconclusive on a malformed pipeline entry instead of passing", async () => {
     const malformed = [
       null,
       {
@@ -1216,11 +1219,14 @@ describe("pr watch", () => {
         return undefined;
       });
 
-      await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline entry");
+      const { outcome } = await watch({ timeoutSeconds: 60 });
+
+      expect(outcome.exitCode).toBe(3);
+      expect(outcome.output.reason).toBe("unconfirmed");
     }
   });
 
-  it("rejects a matching run whose consumed fields are incomplete", async () => {
+  it("stays inconclusive on a matching run whose consumed fields are incomplete", async () => {
     const incomplete = [
       pipeline(3601, { type: "" }),
       pipeline(3601, { createdOn: "" }),
@@ -1235,7 +1241,10 @@ describe("pr watch", () => {
         return undefined;
       });
 
-      await expect(watch({ timeoutSeconds: 60 })).rejects.toThrow("incomplete pipeline entry");
+      const { outcome } = await watch({ timeoutSeconds: 60 });
+
+      expect(outcome.exitCode).toBe(3);
+      expect(outcome.output.reason).toBe("unconfirmed");
     }
   });
 
@@ -1334,7 +1343,7 @@ describe("pr watch", () => {
     expect(progress.some((line) => line.includes("watching build 6201 (default): in_progress"))).toBe(true);
   });
 
-  it("carries an unidentified run's build alias into exclusion", async () => {
+  it("keeps an unidentified run inconclusive after its aliases stop matching", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1356,12 +1365,12 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 30 });
 
-    expect(outcome.exitCode).toBe(8);
-    expect(outcome.output.reason).toBe("no-matching-pipeline");
-    expect(outcome.output.pipelines).toEqual([]);
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
-  it("keeps a partial duplicate of a superseded run from becoming an unidentified target", async () => {
+  it("keeps a partial duplicate of a superseded run from ever passing", async () => {
     let pipelineCalls = 0;
     serve((url) => {
       if (isPrRequest(url)) return response(prPayload());
@@ -1390,9 +1399,9 @@ describe("pr watch", () => {
 
     const { outcome } = await watch({ timeoutSeconds: 30 });
 
-    expect(outcome.exitCode).toBe(0);
-    expect(outcome.output.reason).toBe("success");
-    expect(outcome.output.pipelines).toMatchObject([{ build: 7801, result: "successful" }]);
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
   });
 
   it("does not let API redirects carry credentials off api.bitbucket.org", async () => {
@@ -1450,6 +1459,7 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(1);
     expect(outcome.output.reason).toBe("failed");
     expect(outcome.output.pipelines).toMatchObject([{ build: 4803, result: "failed" }]);
+    expect(sleeps).toContain(10_000);
   });
 
   it("stays inconclusive when one page repeats a build with another result", async () => {
@@ -1574,4 +1584,124 @@ describe("pr watch", () => {
     expect(outcome.output.pipelines).toMatchObject([{ build: 4602, result: "successful" }]);
   });
 
+  it("keeps a matching abbreviated target hash unresolved instead of ignoring it", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(5101, { createdOn: "2026-01-01T10:00:00Z" }),
+          pipeline(5102, {
+            hash: RAW,
+            result: "FAILED",
+            createdOn: "2026-01-01T11:00:00Z",
+          }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+    expect(outcome.output.unidentified_pipelines).toBe(1);
+  });
+
+  it("stays inconclusive when one build reports contradictory terminal results", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page([pipeline(5201, { result: pipelineCalls === 1 ? "FAILED" : "SUCCESSFUL" })]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("stays inconclusive when one build appears under two selectors", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(5301),
+          pipeline(5301, { selector: { type: "custom", pattern: "deploy" } }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("reports a newer clean rerun even when an older build conflicted", async () => {
+    const at = "2026-01-01T10:00:00Z";
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(page([
+          pipeline(5401, { createdOn: at, result: "FAILED" }),
+          pipeline(5401, { createdOn: at }),
+          pipeline(5402, { createdOn: "2026-01-01T11:00:00Z" }),
+        ]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([{ build: 5402, result: "successful" }]);
+  });
+
+  it("does not report an unrecognized pipeline state as pending", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(5501, { state: "" })]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 15 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
+  });
+
+  it("starts a fresh selection when the PR source repository changes", async () => {
+    let prCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) {
+        prCalls++;
+        return response(prPayload({ repo: prCalls === 1 ? "acme/widgets" : "acme/fork" }));
+      }
+      if (url.pathname === `/2.0/repositories/acme/widgets/commit/${RAW}`)
+        return response({ hash: FULL });
+      if (url.pathname === `/2.0/repositories/acme/fork/commit/${RAW}`)
+        return response({ hash: `${RAW}${"f".repeat(28)}` });
+      if (isPipelineRequest(url)) {
+        const sha = url.searchParams.get("target.commit.hash");
+        return sha === FULL ? response(page([pipeline(5601)])) : response(page([]));
+      }
+      return undefined;
+    });
+
+    const { outcome, progress } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(8);
+    expect(outcome.output.reason).toBe("no-matching-pipeline");
+    expect(progress.some((line) => line.includes("in acme/fork"))).toBe(true);
+  });
 });
