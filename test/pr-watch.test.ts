@@ -1835,4 +1835,113 @@ describe("pr watch", () => {
     ).rejects.toThrow("invalid --selector: tags:v1");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("keeps a newer selected run that a later scan stops listing", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page(
+            pipelineCalls === 1
+              ? [pipeline(7001, { state: "IN_PROGRESS" })]
+              : [pipeline(7000)],
+          ),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7001, selector: "default" });
+  });
+
+  it("keeps watching the selector it selected when another selector appears", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page(
+            pipelineCalls === 1
+              ? [pipeline(7101, { state: "IN_PROGRESS" })]
+              : [pipeline(7102, { selector: { type: "custom", pattern: "deploy" } })],
+          ),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+    expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7101, selector: "default" });
+  });
+
+  it("keeps an excluded snapshot of the selected run inconclusive", async () => {
+    const mine = pipeline(7201);
+    const other = pipeline(7201, { prId: 43 });
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([mine, other]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("conflicting");
+  });
+
+  it("reports ambiguous identity instead of pending while a run is active", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(
+          page([pipeline(7301, { state: "IN_PROGRESS" }), pipeline(7302, { prId: null })]),
+        );
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("identity-unresolved");
+  });
+
+  it("clears a page gap once a later scan reads every page", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response({ pagelen: 100 });
+        pipelineCalls++;
+        if (pipelineCalls === 2)
+          return response(
+            page(
+              [pipeline(7401)],
+              "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines?page=2",
+            ),
+          );
+        return response(page([pipeline(7401)]));
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7401 });
+  });
 });

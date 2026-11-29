@@ -102,7 +102,7 @@ export async function watchPullRequest(
   // or selector cannot be confirmed or excluded, so it must never yield a pass.
   let ambiguous = 0;
   let incomplete = false;
-  let lastRun: SelectedPipeline | undefined;
+  let coverageGap = false;
   let scanned = false;
   let polls = 0;
 
@@ -146,10 +146,10 @@ export async function watchPullRequest(
 
   const deadlineReason = (): WatchReason => {
     if (selected?.conflict) return "conflicting";
-    if (incomplete) return "unconfirmed";
+    if (ambiguous > 0) return "identity-unresolved";
+    if (incomplete || coverageGap) return "unconfirmed";
     if (selected && selected.state !== "completed")
       return isActiveState(selected.state) ? "pending" : "unconfirmed";
-    if (ambiguous > 0) return "identity-unresolved";
     if (!scanned) return "unconfirmed";
     return selected ? "unconfirmed" : "no-matching-pipeline";
   };
@@ -199,15 +199,15 @@ export async function watchPullRequest(
 
   const evaluate = (): Evaluation => {
     if (selected?.conflict) return { reason: "conflicting", terminal: true };
-    if (incomplete) return { reason: "unconfirmed", terminal: false };
+    // An incomplete target could belong to any selector, so no verdict taken
+    // from this scan is final.
+    if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
+    if (incomplete || coverageGap) return { reason: "unconfirmed", terminal: false };
     if (selected && selected.state !== "completed")
       return {
         reason: isActiveState(selected.state) ? "pending" : "unconfirmed",
         terminal: false,
       };
-    // An incomplete target could belong to any selector, so no verdict taken
-    // from this scan is final.
-    if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
     const result = selected?.result;
     if (result === "failed") return { reason: "failed", terminal: true };
     if (result === "error") return { reason: "error", terminal: true };
@@ -246,7 +246,7 @@ export async function watchPullRequest(
       availableSelectors = [];
       ambiguous = 0;
       incomplete = false;
-      lastRun = undefined;
+      coverageGap = false;
       scanned = false;
       printedLabel = "";
       progress(
@@ -374,8 +374,10 @@ export async function watchPullRequest(
     // Each complete scan replaces the selection, so a rerun replaces the run it
     // supersedes and an omitted run cannot keep a stale verdict alive.
     const runs: SelectedPipeline[] = [];
+    const excluded: { build: number | undefined; uuid: string }[] = [];
     let ambiguousCount = 0;
-    let incompleteScan = false;
+    let observedUnresolved = false;
+    let gap = false;
     let path = `${repoPath(repo)}/pipelines`;
     const listPath = path;
     let query: Record<string, string | number | undefined> | undefined = {
@@ -388,28 +390,31 @@ export async function watchPullRequest(
       const payload = object(await doRequest(path, query));
       const values = payload["values"];
       if (!Array.isArray(values)) {
-        incompleteScan = true;
+        gap = true;
         break;
       }
       for (const value of values) {
         if (!isObject(value) || !isObject(value["target"])) {
-          incompleteScan = true;
+          observedUnresolved = true;
           continue;
         }
         const target = value["target"];
         const classification = classifyPipeline(target, sha, prId);
         if (classification === "incomplete") {
-          incompleteScan = true;
+          observedUnresolved = true;
           continue;
         }
         if (classification === "unidentified") {
           ambiguousCount++;
           continue;
         }
-        if (classification === "ignore") continue;
+        if (classification === "ignore") {
+          excluded.push({ build: number(value, "build_number"), uuid: text(value, "uuid") });
+          continue;
+        }
         const run = selectedPipeline(value, target);
         if (!run) {
-          incompleteScan = true;
+          observedUnresolved = true;
           continue;
         }
         runs.push(run);
@@ -428,9 +433,11 @@ export async function watchPullRequest(
       ({ path, query } = nextPage(next, listPath));
     }
     // Evidence seen on an earlier scan of this head stays unresolved: a later
-    // scan that no longer lists it cannot prove what it was.
+    // scan that no longer lists it cannot prove what it was. A page that could
+    // not be read only holds the verdict until a later scan reads every page.
     ambiguous = Math.max(ambiguous, ambiguousCount);
-    if (incompleteScan) incomplete = true;
+    if (observedUnresolved) incomplete = true;
+    coverageGap = gap;
 
     const conflictBuilds = new Set<number>();
     const byBuild = new Map<number, SelectedPipeline>();
@@ -458,31 +465,39 @@ export async function watchPullRequest(
       if (!current || isNewer(run, current)) fresh.set(run.selector, run);
     }
     availableSelectors = [...fresh.keys()].sort();
-    if (options.selector) {
-      selectedSelector = options.selector;
-      selected = fresh.get(options.selector);
-    } else if (fresh.size > 1) {
-      selected = undefined;
-      throw new EndWatch("selector-required");
-    } else {
-      const entries = [...fresh.entries()];
-      selectedSelector = entries[0]?.[0] ?? "";
-      selected = entries[0]?.[1];
+    if (!selectedSelector) {
+      if (fresh.size > 1) {
+        selected = undefined;
+        throw new EndWatch("selector-required");
+      }
+      selectedSelector = fresh.keys().next().value ?? "";
     }
-    if (!selected) {
+    const candidate = fresh.get(selectedSelector);
+    const before = selected;
+    if (!candidate) {
       // A selected run that a later scan no longer lists cannot be proven to
       // have vanished, so its evidence keeps the head from passing.
-      if (lastRun) {
-        selected = lastRun;
-        selectedSelector = lastRun.selector;
-        incomplete = true;
-      }
+      if (before) incomplete = true;
+    } else if (!before || sameRun(before, candidate) || isNewer(candidate, before)) {
+      selected = candidate;
+    } else {
+      incomplete = true;
+    }
+    if (!selected) {
       printedLabel = "";
       return;
     }
+    for (const run of [...byBuild.values(), selected]) {
+      for (const record of excluded) {
+        if (
+          (record.build !== undefined && record.build === run.build) ||
+          (!!record.uuid && record.uuid === run.uuid)
+        )
+          conflictBuilds.add(run.build);
+      }
+    }
     if (conflictBuilds.has(selected.build)) selected = { ...selected, conflict: true };
-    if (lastRun && sameRun(lastRun, selected)) selected = mergeRun(lastRun, selected);
-    lastRun = selected;
+    if (before && sameRun(before, selected)) selected = mergeRun(before, selected);
     const label = `${selected.build} ${selected.state}${selected.result ? `/${selected.result}` : ""}`;
     if (label === printedLabel) return;
     printedLabel = label;
