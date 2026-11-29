@@ -1645,6 +1645,31 @@ describe("pr watch", () => {
     expect(outcome.output.reason).toBe("conflicting");
   });
 
+  it("keeps a build seen under two selectors inconclusive after a rerun supersedes it", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        return response(
+          page([
+            pipeline(7251, { createdOn: "2026-01-01T10:00:00Z" }),
+            pipeline(7251, {
+              createdOn: "2026-01-01T10:00:00Z",
+              selector: { type: "custom", pattern: "deploy" },
+            }),
+            pipeline(7252, { createdOn: "2026-01-01T11:00:00Z" }),
+          ]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.result).toBe("inconclusive");
+  });
+
   it("reports a newer clean rerun even when an older build conflicted", async () => {
     const at = "2026-01-01T10:00:00Z";
     serve((url) => {
@@ -1884,6 +1909,39 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(3);
     expect(outcome.output.reason).toBe("unconfirmed");
     expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7101, selector: "default" });
+  });
+
+  it("asks for a selector when another selector appears mid-watch", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        return response(
+          page(
+            pipelineCalls === 1
+              ? [pipeline(7151, { state: "IN_PROGRESS" })]
+              : [
+                  pipeline(7151),
+                  pipeline(7152, { selector: { type: "custom", pattern: "deploy" } }),
+                ],
+          ),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("selector-required");
+    expect(outcome.output.help).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("custom:deploy"),
+        expect.stringContaining("default"),
+      ]),
+    );
   });
 
   it("keeps an excluded snapshot of the selected run inconclusive", async () => {

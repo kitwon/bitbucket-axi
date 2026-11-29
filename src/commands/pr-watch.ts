@@ -453,6 +453,9 @@ export async function watchPullRequest(
     for (const run of runs) {
       const seen = byBuild.get(run.build);
       if (seen) {
+        // One build cannot belong to two selectors, so the choice of selector
+        // stays unproven even when a newer run supersedes this build.
+        if (seen.selector !== run.selector) incomplete = true;
         if (contradicts(seen, run, true)) conflictBuilds.add(run.build);
         byBuild.set(run.build, preferSnapshot(seen, run));
       } else {
@@ -473,11 +476,11 @@ export async function watchPullRequest(
       if (!current || isNewer(run, current)) fresh.set(run.selector, run);
     }
     availableSelectors = [...fresh.keys()].sort();
+    if (!options.selector && fresh.size > 1) {
+      selected = undefined;
+      throw new EndWatch("selector-required");
+    }
     if (!selectedSelector) {
-      if (fresh.size > 1) {
-        selected = undefined;
-        throw new EndWatch("selector-required");
-      }
       // An automatically chosen selector has to come from a complete scan, or a
       // later selector could be missed without ever asking the caller. Runs read
       // before the unreadable page stay evidence this head cannot pass on.
