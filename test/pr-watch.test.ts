@@ -1944,4 +1944,56 @@ describe("pr watch", () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7401 });
   });
+
+  it("does not choose a selector from a partially read scan", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        if (url.searchParams.get("page") === "2") return response({ pagelen: 100 });
+        pipelineCalls++;
+        if (pipelineCalls === 1)
+          return response(
+            page(
+              [pipeline(7501)],
+              "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines?page=2",
+            ),
+          );
+        return response(
+          page([
+            pipeline(7502),
+            pipeline(7503, { selector: { type: "custom", pattern: "deploy" } }),
+          ]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("selector-required");
+  });
+
+  it("recovers once a scan again lists the selected run", async () => {
+    let pipelineCalls = 0;
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) {
+        pipelineCalls++;
+        if (pipelineCalls === 2) return response({ pagelen: 100 });
+        return response(
+          page([pipeline(7601, pipelineCalls === 1 ? { state: "IN_PROGRESS" } : {})]),
+        );
+      }
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 60 });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines?.[0]).toMatchObject({ build: 7601 });
+  });
 });

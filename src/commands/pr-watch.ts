@@ -103,6 +103,7 @@ export async function watchPullRequest(
   let ambiguous = 0;
   let incomplete = false;
   let coverageGap = false;
+  let selectionLost = false;
   let scanned = false;
   let polls = 0;
 
@@ -147,7 +148,7 @@ export async function watchPullRequest(
   const deadlineReason = (): WatchReason => {
     if (selected?.conflict) return "conflicting";
     if (ambiguous > 0) return "identity-unresolved";
-    if (incomplete || coverageGap) return "unconfirmed";
+    if (incomplete || coverageGap || selectionLost) return "unconfirmed";
     if (selected && selected.state !== "completed")
       return isActiveState(selected.state) ? "pending" : "unconfirmed";
     if (!scanned) return "unconfirmed";
@@ -202,7 +203,8 @@ export async function watchPullRequest(
     // An incomplete target could belong to any selector, so no verdict taken
     // from this scan is final.
     if (ambiguous > 0) return { reason: "identity-unresolved", terminal: false };
-    if (incomplete || coverageGap) return { reason: "unconfirmed", terminal: false };
+    if (incomplete || coverageGap || selectionLost)
+      return { reason: "unconfirmed", terminal: false };
     if (selected && selected.state !== "completed")
       return {
         reason: isActiveState(selected.state) ? "pending" : "unconfirmed",
@@ -247,6 +249,7 @@ export async function watchPullRequest(
       ambiguous = 0;
       incomplete = false;
       coverageGap = false;
+      selectionLost = false;
       scanned = false;
       printedLabel = "";
       progress(
@@ -470,18 +473,26 @@ export async function watchPullRequest(
         selected = undefined;
         throw new EndWatch("selector-required");
       }
+      // An automatically chosen selector has to come from a complete scan, or a
+      // later selector could be missed without ever asking the caller.
+      if (gap || fresh.size === 0) {
+        selected = undefined;
+        printedLabel = "";
+        return;
+      }
       selectedSelector = fresh.keys().next().value ?? "";
     }
     const candidate = fresh.get(selectedSelector);
     const before = selected;
+    // A selected run that one scan does not list may reappear untouched, so a
+    // lost candidate is only unresolved until a scan proves it gone.
+    selectionLost = false;
     if (!candidate) {
-      // A selected run that a later scan no longer lists cannot be proven to
-      // have vanished, so its evidence keeps the head from passing.
-      if (before) incomplete = true;
+      selectionLost = !!before;
     } else if (!before || sameRun(before, candidate) || isNewer(candidate, before)) {
       selected = candidate;
     } else {
-      incomplete = true;
+      selectionLost = true;
     }
     if (!selected) {
       printedLabel = "";
