@@ -1,0 +1,5 @@
+# This repository has no CI service: it ships no .github/workflows and registers no
+# external checks, so a pipeline run can never observe a check on any head.
+# Declaring that here lets no-mistakes report "repository declares no CI (no_ci: true)"
+# instead of waiting out its CI monitor on an empty check list.
+no_ci: true
