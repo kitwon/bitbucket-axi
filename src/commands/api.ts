@@ -15,8 +15,8 @@ export const API_HELP = `usage: bitbucket-axi api [<method>] <path> [flags]
 description: Make an authenticated Bitbucket Cloud REST API v2.0 request.
 methods[6]:
   GET, POST, PUT, PATCH, DELETE, HEAD
-flags[5]:
-  --field <key=value> (repeatable, JSON body or GET query), --body-file <path> (PR-description writes only), --file <form-field>=<local path> (repeatable, sends multipart/form-data), --full, -R/--repo <workspace/repo>
+flags[6]:
+  --field <key=value> (repeatable, JSON body or GET query), --body-file <path> (PR-description writes only), --file <form-field>=<local path> (repeatable, sends multipart/form-data), --full, --json (complete response body), -R/--repo <workspace/repo>
 examples[4]:
   bitbucket-axi api /repositories/{workspace}/{repo}
   bitbucket-axi api GET /user
@@ -30,7 +30,7 @@ notes[5]:
   --body-file sends one UTF-8 Markdown file as the PR description and cannot be combined with --field description=... or --file. Serialized {description: ...} envelopes are rejected, and a successful write is read back for exact equality.
 `;
 
-export async function apiCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json>> {
+export async function apiCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json> | string> {
   const parsed = parseArgs(
     args,
     [
@@ -38,6 +38,7 @@ export async function apiCommand(args: string[], ctx?: RepoContext): Promise<Rec
       { name: "--body-file" },
       { name: "--file", repeatable: true },
       { name: "--full", boolean: true },
+      { name: "--json", boolean: true },
     ],
     "bitbucket-axi api",
   );
@@ -105,6 +106,7 @@ export async function apiCommand(args: string[], ctx?: RepoContext): Promise<Rec
       intendedDescription,
     );
   }
+  if (boolFlag(parsed, "--json")) return JSON.stringify(response.payload);
   const full = boolFlag(parsed, "--full");
   const truncated = truncateJson(response.payload, full);
   return {

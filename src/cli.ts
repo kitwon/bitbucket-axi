@@ -19,12 +19,13 @@ import {
   prCommand,
   repoCommand,
 } from "./commands/index.js";
+import { BitbucketHttpError } from "./client.js";
 import { resolveRepo, type RepoContext } from "./context.js";
 
 export const DESCRIPTION = "Inspect repositories, pull requests, and pipelines in Bitbucket Cloud with agent-efficient output.";
 export const TOP_HELP = `usage: bitbucket-axi [command] [args] [flags]
 commands[6]:
-  repo view, pr list|view|create|watch, pipeline list|view|run, api, config set|status|clear|git, credential-helper
+  repo view, pr list|view|comments|reply|create|watch, pipeline list|view|run, api, config set|status|clear|git, credential-helper
 flags[3]:
   -R/--repo <workspace/repo> (after command), --help, -v/-V/--version
 examples[4]:
@@ -44,7 +45,7 @@ const HELP: Record<string, string> = {
   "credential-helper": CREDENTIAL_HELPER_HELP,
 };
 
-type Handler = (args: string[], ctx?: RepoContext) => Promise<Record<string, unknown>>;
+type Handler = (args: string[], ctx?: RepoContext) => Promise<Record<string, unknown> | string>;
 
 export async function main(options: {
   argv?: string[];
@@ -55,8 +56,15 @@ export async function main(options: {
   const wrap = (handler: Handler) => (args: string[]) =>
     handler(stripRepoFlag(args), resolveRepo(args));
 
+  const argv = options.argv ?? process.argv.slice(2);
+  const [command, subcommand] = argv;
+  const json = argv.includes("--json") && (
+    command === "api" ||
+    (command === "pr" && ["list", "view", "comments"].includes(subcommand ?? "")) ||
+    (command === "pipeline" && ["list", "view"].includes(subcommand ?? ""))
+  );
   await runAxiCli({
-    ...(options.argv ? { argv: options.argv } : {}),
+    argv,
     ...(options.stdout ? { stdout: options.stdout } : {}),
     description: DESCRIPTION,
     version: VERSION,
@@ -80,28 +88,26 @@ export async function main(options: {
     },
     home: (args) => homeCommand(args, resolveRepo(args)),
     getCommandHelp: (command) => HELP[command],
-    formatError: formatError,
+    formatError: (error) => formatError(error, json),
   });
 }
 
-function formatError(error: unknown): { output: string; exitCode: number } {
-  if (error instanceof AxiError) {
-    return {
-      output: `${encode({
-        error: error.message,
-        code: error.code,
-        ...(error.suggestions.length ? { help: error.suggestions } : {}),
-      })}\n`,
-      exitCode: error.code === "VALIDATION_ERROR" ? 2 : 1,
-    };
-  }
-  return {
-    output: `${encode({
+function formatError(error: unknown, json: boolean): { output: string; exitCode: number } {
+  const details = error instanceof AxiError
+    ? {
+      error: error.message,
+      code: error.code,
+      ...(error.suggestions.length ? { help: error.suggestions } : {}),
+      ...(json && error instanceof BitbucketHttpError ? { http_status: error.status } : {}),
+    }
+    : {
       error: "Unexpected failure",
       code: "INTERNAL_ERROR",
       help: ["Retry with validated arguments; report the command if the failure persists"],
-    })}\n`,
-    exitCode: 1,
+    };
+  return {
+    output: `${json ? JSON.stringify(details) : encode(details)}\n`,
+    exitCode: details.code === "VALIDATION_ERROR" ? 2 : 1,
   };
 }
 

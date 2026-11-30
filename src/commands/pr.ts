@@ -11,12 +11,16 @@ import { actor, branch, boundedInt, compact, exactPositionals, jsonArray, nested
 import { watchPullRequest } from "./pr-watch.js";
 
 export const PR_HELP = `usage: bitbucket-axi pr <subcommand> [flags]
-subcommands[4]:
-  list, view <id>, create, watch <id>
+subcommands[6]:
+  list, view <id>, comments <id>, reply <id>, create, watch <id>
 flags{list}:
-  --state <open|merged|declined|superseded|all> (default open), --limit <1-100> (default 30), --fields <source,destination,created,url,draft,comments>, -R/--repo <workspace/repo>
+  --state <open|merged|declined|superseded|all> (default open), --limit <1-100> (default 30), --fields <source,destination,created,url,draft,comments>, --json (complete API page), -R/--repo <workspace/repo>
 flags{view}:
-  --full, -R/--repo <workspace/repo>
+  --full, --json (complete API object), -R/--repo <workspace/repo>
+flags{comments}:
+  --json (array of comments from all pages), -R/--repo <workspace/repo>
+flags{reply}:
+  --parent <comment-id>, --body-file <path> (exact UTF-8 reply text), -R/--repo <workspace/repo>
 flags{create}:
   --title <text>, --source <branch>, --destination <branch>, --body <text> | --body-file <path>, --close-source, -R/--repo <workspace/repo>
 flags{watch}:
@@ -26,23 +30,27 @@ notes[4]:
   --body is checked before it is sent: every Downloads image it references must exist under its exact URL name.
   The saved description is read back and must exactly equal the input; serialized {description: ...} envelopes are rejected before sending.
   watch follows the pull request head and reports one native pipeline for it, printing the selected build with its selector; when several selectors qualify it lists them and asks for --selector instead of guessing; a failed or stopped run is reread and relisted before a verdict. Progress goes to stderr; the final result goes to stdout. Exit codes: 0 passed, 1 failed/error/stopped/expired/unknown, 3 inconclusive (PR closed, unidentified target, several selectors, unconfirmed or conflicting result), 8 still active, no matching pipeline, or rate limited at the deadline, 130 interrupted.
-examples[4]:
+examples[6]:
   bitbucket-axi pr list --state open
   bitbucket-axi pr view 42 --full
+  bitbucket-axi pr comments 42 --json -R workspace/repo
+  bitbucket-axi pr reply 42 --parent 123 --body-file reply.md -R workspace/repo
   bitbucket-axi pr create --title "Fix auth" --source fix/auth --destination main
   bitbucket-axi pr watch 42 --selector default --interval 10 --timeout 1800
 `;
 
 const PR_LIST_FIELDS = new Set(["source", "destination", "created", "url", "draft", "comments"]);
+const PR_SUBCOMMANDS = ["list", "view", "comments", "reply", "create", "watch"];
 
-export async function prCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json>> {
+export async function prCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json> | string> {
   const subcommand = args[0];
-  if (!subcommand) throw subcommandError("pr", ["list", "view", "create", "watch"]);
   if (subcommand === "list") return prList(args.slice(1), requireRepo(ctx));
   if (subcommand === "view") return prView(args.slice(1), requireRepo(ctx));
+  if (subcommand === "comments") return prComments(args.slice(1), requireRepo(ctx));
+  if (subcommand === "reply") return prReply(args.slice(1), requireRepo(ctx));
   if (subcommand === "create") return prCreate(args.slice(1), requireRepo(ctx));
   if (subcommand === "watch") return prWatch(args.slice(1), requireRepo(ctx));
-  throw subcommandError("pr", ["list", "view", "create", "watch"], subcommand);
+  throw subcommandError("pr", PR_SUBCOMMANDS, subcommand);
 }
 
 async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
@@ -81,13 +89,14 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
   }
 }
 
-async function prList(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
+async function prList(args: string[], ctx: RepoContext): Promise<Record<string, Json> | string> {
   const parsed = parseArgs(
     args,
     [
       { name: "--state" },
       { name: "--limit" },
       { name: "--fields" },
+      { name: "--json", boolean: true },
     ],
     "bitbucket-axi pr list",
   );
@@ -108,6 +117,7 @@ async function prList(args: string[], ctx: RepoContext): Promise<Record<string, 
       },
     }),
   );
+  if (boolFlag(parsed, "--json")) return JSON.stringify(payload);
   const values = jsonArray(payload["values"]);
   const rows = values.map((value) => prListRow(object(value), extras));
   const description = state === "all" ? "pull requests" : `${state} pull requests`;
@@ -122,11 +132,16 @@ async function prList(args: string[], ctx: RepoContext): Promise<Record<string, 
   };
 }
 
-async function prView(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
-  const parsed = parseArgs(args, [{ name: "--full", boolean: true }], "bitbucket-axi pr view");
+async function prView(args: string[], ctx: RepoContext): Promise<Record<string, Json> | string> {
+  const parsed = parseArgs(
+    args,
+    [{ name: "--full", boolean: true }, { name: "--json", boolean: true }],
+    "bitbucket-axi pr view",
+  );
   exactPositionals(parsed, 1, "bitbucket-axi pr view <id>");
   const id = positiveId(parsed.positionals[0]!, "pull request id");
   const raw = object(await bitbucketRequest(`${repoPath(ctx)}/pullrequests/${id}`));
+  if (boolFlag(parsed, "--json")) return JSON.stringify(raw);
   const description = text(raw, "description");
   const truncated = !boolFlag(parsed, "--full") && description.length > 700;
   return {
@@ -146,6 +161,57 @@ async function prView(args: string[], ctx: RepoContext): Promise<Record<string, 
     }),
     ...(truncated ? { help: [`Run \`bitbucket-axi pr view ${id} --full${repoHint(ctx)}\``] } : {}),
   };
+}
+
+async function prComments(args: string[], ctx: RepoContext): Promise<Record<string, Json> | string> {
+  const parsed = parseArgs(args, [{ name: "--json", boolean: true }], "bitbucket-axi pr comments");
+  exactPositionals(parsed, 1, "bitbucket-axi pr comments <id>");
+  const id = positiveId(parsed.positionals[0]!, "pull request id");
+  const path = `${repoPath(ctx)}/pullrequests/${id}/comments`;
+  const endpoint = new URL(`https://api.bitbucket.org/2.0/${path}`);
+  const comments: JsonObject[] = [];
+  const visited = new Set<string>();
+  let page = endpoint;
+  while (true) {
+    const query = page.searchParams.toString();
+    if (visited.has(query))
+      throw new AxiError("Bitbucket returned a repeated comment pagination link", "API_ERROR");
+    visited.add(query);
+
+    const payload = object(await bitbucketRequest(query ? `${path}?${query}` : path));
+    const values = payload["values"];
+    if (!Array.isArray(values))
+      throw new AxiError("Bitbucket returned a comment page without a values array", "API_ERROR");
+    for (const value of values) comments.push(object(value));
+
+    const next = payload["next"];
+    if (next === undefined || next === null) break;
+    if (typeof next !== "string" || !next.trim())
+      throw new AxiError("Bitbucket returned an invalid comment pagination link", "API_ERROR");
+    let url: URL;
+    try {
+      url = new URL(next, page);
+    } catch {
+      throw new AxiError("Bitbucket returned an invalid comment pagination link", "API_ERROR");
+    }
+    if (url.origin !== endpoint.origin || url.pathname !== endpoint.pathname)
+      throw new AxiError("Bitbucket returned a pagination link outside this comment list", "API_ERROR");
+    page = url;
+  }
+  return boolFlag(parsed, "--json") ? JSON.stringify(comments) : { comments };
+}
+
+async function prReply(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
+  const parsed = parseArgs(args, [{ name: "--parent" }, { name: "--body-file" }], "bitbucket-axi pr reply");
+  exactPositionals(parsed, 1, "bitbucket-axi pr reply <id> --parent <comment-id> --body-file <path>");
+  const id = positiveId(parsed.positionals[0]!, "pull request id");
+  const parentId = positiveId(requiredFlag(parsed, "--parent"), "parent comment id");
+  const raw = readPrBodyFile(requiredFlag(parsed, "--body-file"), "reply");
+  const comment = object(await bitbucketRequest(`${repoPath(ctx)}/pullrequests/${id}/comments`, {
+    method: "POST",
+    body: { parent: { id: parentId }, content: { raw } },
+  }));
+  return { comment };
 }
 
 async function prCreate(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {

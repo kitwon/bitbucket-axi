@@ -1,5 +1,5 @@
 import { AxiError } from "axi-sdk-js";
-import { parseArgs, positiveInt, stringFlag, stringFlags, type ParsedArgs } from "../args.js";
+import { boolFlag, parseArgs, positiveInt, stringFlag, stringFlags, type ParsedArgs } from "../args.js";
 import { bitbucketRequest, type Json, type JsonObject } from "../client.js";
 import type { RepoContext } from "../context.js";
 import { exactPositionals, jsonArray, noPositionals, number, object, parseFields, pipelineDetail, pipelineListRow, repoHint, repoPath, requiredFlag, requireRepo, subcommandError, text } from "./utils.js";
@@ -8,9 +8,9 @@ export const PIPELINE_HELP = `usage: bitbucket-axi pipeline <subcommand> [flags]
 subcommands[3]:
   list, view <uuid>, run
 flags{list}:
-  --status <name>, --limit <1-100> (default 30), --fields <creator,commit,created,completed,duration,url>, -R/--repo <workspace/repo>
+  --status <name>, --limit <1-100> (default 30), --fields <creator,commit,created,completed,duration,url>, --json (complete API page), -R/--repo <workspace/repo>
 flags{view}:
-  -R/--repo <workspace/repo>
+  --json (complete API object), -R/--repo <workspace/repo>
 flags{run}:
   --branch <name>, --custom <pipeline-name>, --variable <key=value> (repeatable), --secured-variable <key=value> (repeatable), -R/--repo <workspace/repo>
 examples[4]:
@@ -22,7 +22,7 @@ examples[4]:
 
 const PIPELINE_LIST_FIELDS = new Set(["creator", "commit", "created", "completed", "duration", "url"]);
 
-export async function pipelineCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json>> {
+export async function pipelineCommand(args: string[], ctx?: RepoContext): Promise<Record<string, Json> | string> {
   const subcommand = args[0];
   if (!subcommand) throw subcommandError("pipeline", ["list", "view", "run"]);
   if (subcommand === "list") return pipelineList(args.slice(1), requireRepo(ctx));
@@ -31,10 +31,10 @@ export async function pipelineCommand(args: string[], ctx?: RepoContext): Promis
   throw subcommandError("pipeline", ["list", "view", "run"], subcommand);
 }
 
-async function pipelineList(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
+async function pipelineList(args: string[], ctx: RepoContext): Promise<Record<string, Json> | string> {
   const parsed = parseArgs(
     args,
-    [{ name: "--status" }, { name: "--limit" }, { name: "--fields" }],
+    [{ name: "--status" }, { name: "--limit" }, { name: "--fields" }, { name: "--json", boolean: true }],
     "bitbucket-axi pipeline list",
   );
   noPositionals(parsed, "bitbucket-axi pipeline list");
@@ -46,6 +46,7 @@ async function pipelineList(args: string[], ctx: RepoContext): Promise<Record<st
       query: { pagelen: limit, sort: "-created_on", status: status?.toUpperCase() },
     }),
   );
+  if (boolFlag(parsed, "--json")) return JSON.stringify(payload);
   const values = jsonArray(payload["values"]);
   const rows = values.map((value) => pipelineListRow(object(value), extras));
   return {
@@ -59,8 +60,8 @@ async function pipelineList(args: string[], ctx: RepoContext): Promise<Record<st
   };
 }
 
-async function pipelineView(args: string[], ctx: RepoContext): Promise<Record<string, Json>> {
-  const parsed = parseArgs(args, [], "bitbucket-axi pipeline view");
+async function pipelineView(args: string[], ctx: RepoContext): Promise<Record<string, Json> | string> {
+  const parsed = parseArgs(args, [{ name: "--json", boolean: true }], "bitbucket-axi pipeline view");
   exactPositionals(parsed, 1, "bitbucket-axi pipeline view <uuid>");
   const id = parsed.positionals[0]!;
   if (!/^\{?[0-9a-f-]{8,}\}?$/i.test(id))
@@ -68,6 +69,7 @@ async function pipelineView(args: string[], ctx: RepoContext): Promise<Record<st
       "Copy the uuid from `bitbucket-axi pipeline list --fields uuid`",
     ]);
   const raw = object(await bitbucketRequest(`${repoPath(ctx)}/pipelines/${encodeURIComponent(id)}`));
+  if (boolFlag(parsed, "--json")) return JSON.stringify(raw);
   return { pipeline: pipelineDetail(raw) };
 }
 
