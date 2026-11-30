@@ -72,12 +72,15 @@ When omitted, `bitbucket-axi` scans git remotes for a `bitbucket.org` repository
 | `pr list` | List pull requests |
 | `pr view <id>` | Show one pull request; use `--full` for complete text |
 | `pr create` | Create a pull request |
+| `pr watch <id>` | Follow the PR head and report one native pipeline attached to that exact PR and commit |
 | `pipeline list` | List pipeline runs |
 | `pipeline view <uuid>` | Show one pipeline run |
 | `pipeline run` | Trigger a branch or custom pipeline, with optional variables |
 | `api [method] <path>` | Call any Bitbucket Cloud REST API v2.0 path; `--file` sends a multipart upload |
 
 Run `bitbucket-axi --help` or `bitbucket-axi <command> --help` for the complete, concise flag reference.
+
+`pr watch` selects only native `pipeline_pullrequest_target` runs whose full commit hash and pull request ID match the watched PR. It follows head changes and watches one pipeline selector at a time, printing the selected build with its selector. When several selectors qualify it lists them and exits `3` unless `--selector` names one, instead of guessing. `--selector` accepts `default`, `branch:<pattern>`, `custom:<pattern>` or `pull-requests:<pattern>`, and a native selector pattern is always watched as its own selector. A failed or stopped run is confirmed by rereading the PR and relisting its head, so a newer attempt on the same head or a new head is followed; the head is reread again before reporting a result. A plausible target that does not prove its PR identity is never treated as a pass. Progress goes to stderr; one result goes to stdout. The deadline bounds requests, pagination and rate-limit waits; the credential lookup that precedes the first request runs synchronously and cannot be interrupted, so a locked keychain prompt can delay the watch past its deadline. Exit codes: `0` passed, `1` failed/error/stopped/expired/unknown, `3` inconclusive (PR closed, unidentified target, several selectors, a result left unconfirmed at the deadline, or conflicting results for one build), `8` still active, no matching pipeline, or rate limited at the deadline, `130` interrupted.
 
 ## Git over HTTPS (optional)
 
@@ -99,6 +102,7 @@ bitbucket-axi pr list --state open --fields source,destination
 bitbucket-axi pr view 42 --full
 bitbucket-axi pr create --title "Fix auth" --source fix/auth --destination main --body "Resolves token refresh"
 bitbucket-axi pr create --title "Fix auth" --source fix/auth --destination main --body-file body.md
+bitbucket-axi pr watch 42 --selector default --interval 10 --timeout 1800
 bitbucket-axi pipeline list --fields commit,url
 bitbucket-axi pipeline run --branch main
 bitbucket-axi pipeline run --branch main --custom "Deploy production"

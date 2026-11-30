@@ -271,6 +271,36 @@ describe("Bitbucket commands", () => {
     expect(String(url)).toBe("https://api.bitbucket.org/2.0/repositories/acme/widgets");
   });
 
+  it("refuses an API path that would leave api.bitbucket.org", async () => {
+    await expect(apiCommand(["/http:evil.com/"], ctx)).rejects.toThrow(
+      "API requests must stay on https://api.bitbucket.org",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("follows Bitbucket's storage redirect for downloads reads only", async () => {
+    fetchMock.mockResolvedValue(response({ ok: true }));
+    await apiCommand(["/repositories/{workspace}/{repo}/downloads/shot.png"], ctx);
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("follow");
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(response({ ok: true }));
+    await apiCommand([
+      "/repositories/{workspace}/{repo}/downloads/shot.png?ref=main/screenshots",
+    ], ctx);
+    const downloadUrl = new URL(String(fetchMock.mock.calls[0]![0]));
+    expect(downloadUrl.pathname).toBe(
+      "/2.0/repositories/acme/widgets/downloads/shot.png",
+    );
+    expect(downloadUrl.searchParams.get("ref")).toBe("main/screenshots");
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("follow");
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(response({ id: 42 }));
+    await apiCommand(["/repositories/{workspace}/{repo}/pullrequests/42"], ctx);
+    expect(fetchMock.mock.calls[0]![1]?.redirect).toBe("error");
+  });
+
   it("sends PR description updates as PUT JSON with the stored API credential", async () => {
     fetchMock
       .mockResolvedValueOnce(response({ id: 42, description: "Updated safely" }))
