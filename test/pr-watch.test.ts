@@ -62,7 +62,7 @@ function pipeline(build: number, options: PipelineOptions = {}) {
     target: {
       type: options.type ?? "pipeline_pullrequest_target",
       commit: { hash: options.hash ?? FULL },
-      selector: options.selector ?? { type: "pull-requests", pattern: "**" },
+      selector: options.selector ?? { type: "default" },
       ...(options.prId === null ? {} : { pullrequest: { id: options.prId ?? 42 } }),
     },
     state: {
@@ -1664,10 +1664,10 @@ describe("pr watch", () => {
       return undefined;
     });
 
-    const { outcome } = await watch({ timeoutSeconds: 30 });
+    const { outcome } = await watch({ timeoutSeconds: 30, selector: "default" });
 
     expect(outcome.exitCode).toBe(3);
-    expect(outcome.output.result).toBe("inconclusive");
+    expect(outcome.output.reason).toBe("unconfirmed");
   });
 
   it("reports a newer clean rerun even when an older build conflicted", async () => {
@@ -1688,6 +1688,94 @@ describe("pr watch", () => {
 
     expect(outcome.exitCode).toBe(0);
     expect(outcome.output.pipelines).toMatchObject([{ build: 5402, result: "successful" }]);
+  });
+
+  it("asks which pull request pattern to watch when two qualify", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(
+          page([
+            pipeline(9401, { selector: { type: "pull-requests", pattern: "main" } }),
+            pipeline(9402, { selector: { type: "pull-requests", pattern: "release/*" } }),
+          ]),
+        );
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("selector-required");
+    expect(outcome.output.help).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("pull-requests:main"),
+        expect.stringContaining("pull-requests:release/*"),
+      ]),
+    );
+  });
+
+  it("watches the pull request pattern named by --selector", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(
+          page([
+            pipeline(9411, { selector: { type: "pull-requests", pattern: "main" } }),
+            pipeline(9412, { selector: { type: "pull-requests", pattern: "release/*" } }),
+          ]),
+        );
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30, selector: "pull-requests:release/*" });
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.output.pipelines).toMatchObject([
+      { build: 9412, selector: "pull-requests:release/*" },
+    ]);
+  });
+
+  it.each([
+    ["a commit hash that is not hexadecimal", pipeline(9501, { hash: "not-a-hash" })],
+    ["a fractional pull request id", pipeline(9502, { prId: 42.5 })],
+    ["a zero build number", pipeline(0)],
+    ["a selector without a pattern", pipeline(9503, { selector: { type: "pull-requests" } })],
+  ])("stays inconclusive on %s beside a matching success", async (_name, malformed) => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url)) return response(page([pipeline(9500), malformed]));
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
+  });
+
+  it("keeps an ordering conflict on one build from being hidden by a newer success", async () => {
+    serve((url) => {
+      if (isPrRequest(url)) return response(prPayload());
+      if (url.pathname.includes("/commit/")) return response({ hash: FULL });
+      if (isPipelineRequest(url))
+        return response(
+          page([
+            pipeline(9601, { createdOn: "2026-01-01T12:00:00Z" }),
+            pipeline(9601, { createdOn: "2026-01-01T10:00:00Z" }),
+            pipeline(9602, { createdOn: "2026-01-01T11:00:00Z" }),
+          ]),
+        );
+      return undefined;
+    });
+
+    const { outcome } = await watch({ timeoutSeconds: 30 });
+
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.output.reason).toBe("unconfirmed");
   });
 
   it("does not report an unrecognized pipeline state as pending", async () => {
@@ -2066,7 +2154,7 @@ describe("pr watch", () => {
         if (pipelineCalls === 1)
           return response(
             page(
-              [pipeline(8002, { state: "FAILED", result: "FAILED" })],
+              [pipeline(8002, { state: "COMPLETED", result: "FAILED" })],
               "https://api.bitbucket.org/2.0/repositories/acme/widgets/pipelines?page=2",
             ),
           );

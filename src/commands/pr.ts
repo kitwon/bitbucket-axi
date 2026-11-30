@@ -20,7 +20,7 @@ flags{view}:
 flags{create}:
   --title <text>, --source <branch>, --destination <branch>, --body <text> | --body-file <path>, --close-source, -R/--repo <workspace/repo>
 flags{watch}:
-  --interval <seconds 1-300> (default 10), --timeout <seconds 1-86400> (default 1800), --selector <default|branch:<pattern>|custom:<pattern>>, -R/--repo <workspace/repo>
+  --interval <seconds 1-300> (default 10), --timeout <seconds 1-86400> (default 1800), --selector <default|branch:<pattern>|custom:<pattern>|pull-requests:<pattern>>, -R/--repo <workspace/repo>
 notes[4]:
   --body and --body-file are mutually exclusive. The file is read as UTF-8, with its Markdown and trailing newline unchanged.
   --body is checked before it is sent: every Downloads image it references must exist under its exact URL name.
@@ -56,9 +56,13 @@ async function prWatch(args: string[], ctx: RepoContext): Promise<Record<string,
   const interval = boundedInt(stringFlag(parsed, "--interval"), "--interval", 1, 300, 10);
   const timeout = boundedInt(stringFlag(parsed, "--timeout"), "--timeout", 1, 86400, 1800);
   const selector = stringFlag(parsed, "--selector");
-  if (selector !== undefined && selector !== "default" && !/^(?:branch|custom):.+$/.test(selector))
+  if (
+    selector !== undefined &&
+    selector !== "default" &&
+    !/^(?:branch|custom|pull-requests):.+$/.test(selector)
+  )
     throw new AxiError(`invalid --selector: ${selector}`, "VALIDATION_ERROR", [
-      "Use default, branch:<pattern>, or custom:<pattern>",
+      "Use default, branch:<pattern>, custom:<pattern>, or pull-requests:<pattern>",
     ]);
   const controller = new AbortController();
   const onSigint = () => controller.abort();

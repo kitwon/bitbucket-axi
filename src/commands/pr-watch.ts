@@ -404,6 +404,11 @@ export async function watchPullRequest(
           continue;
         }
         const target = value["target"];
+        const buildValue = value["build_number"];
+        if (buildValue !== undefined && !isPositiveInteger(buildValue)) {
+          observedUnresolved = true;
+          continue;
+        }
         const classification = classifyPipeline(target, sha, prId);
         if (classification === "incomplete") {
           observedUnresolved = true;
@@ -456,6 +461,7 @@ export async function watchPullRequest(
         // One build cannot belong to two selectors, so the choice of selector
         // stays unproven even when a newer run supersedes this build.
         if (seen.selector !== run.selector) incomplete = true;
+        if (seen.createdOn !== run.createdOn) incomplete = true;
         if (contradicts(seen, run, true)) conflictBuilds.add(run.build);
         byBuild.set(run.build, preferSnapshot(seen, run));
       } else {
@@ -523,7 +529,10 @@ export async function watchPullRequest(
     )
       conflictBuilds.add(candidate.build);
     if (conflictBuilds.has(selected.build)) selected = { ...selected, conflict: true };
-    if (before && sameRun(before, selected)) selected = mergeRun(before, selected);
+    if (before && sameRun(before, selected)) {
+      if (before.createdOn !== selected.createdOn) incomplete = true;
+      selected = mergeRun(before, selected);
+    }
     const label = `${selected.build} ${selected.state}${selected.result ? `/${selected.result}` : ""}`;
     if (label === printedLabel) return;
     printedLabel = label;
@@ -576,14 +585,20 @@ function classifyPipeline(
   const type = text(target, "type");
   if (!type) return "incomplete";
   if (type !== "pipeline_pullrequest_target") return "ignore";
-  const hash = nestedText(target, "commit", "hash").toLowerCase();
+  const hash = nestedText(target, "commit", "hash");
+  if (hash && !/^[0-9a-f]{7,40}$/.test(hash)) return "incomplete";
+  const prRef = isObject(target["pullrequest"]) ? target["pullrequest"] : undefined;
+  const targetPr = prRef ? prRef["id"] : undefined;
+  if (targetPr !== undefined && !isPositiveInteger(targetPr)) return "incomplete";
   // An abbreviated hash that prefixes the watched commit may be that commit.
   if (hash && hash !== sha && !sha.startsWith(hash)) return "ignore";
-  const prRef = isObject(target["pullrequest"]) ? target["pullrequest"] : undefined;
-  const targetPr = prRef ? number(prRef, "id") : undefined;
   if (targetPr !== undefined && targetPr !== prId) return "ignore";
   if (hash !== sha || targetPr !== prId) return "unidentified";
   return "match";
+}
+
+function isPositiveInteger(value: unknown): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
 function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline | undefined {
@@ -603,16 +618,17 @@ function selectedPipeline(raw: JsonObject, target: JsonObject): SelectedPipeline
   };
 }
 
-// A default pull request pipeline reports the `pull-requests` selector, which is
-// the CLI's `default`; a run without a readable selector is missing evidence.
+// Each native selector keeps its own pattern; a run without a readable selector
+// is missing evidence and cannot be matched through another field.
 function selectorOf(target: JsonObject): string | undefined {
   const selector = target["selector"];
   if (!isObject(selector)) return undefined;
   const type = text(selector, "type");
   if (!type) return undefined;
-  if (type === "default" || type === "pull-requests") return "default";
-  const pattern = text(selector, "pattern") || text(selector, "name");
+  if (type === "default") return "default";
+  const pattern = text(selector, "pattern");
   if (!pattern) return undefined;
+  if (type === "pull-requests") return `pull-requests:${pattern}`;
   if (type === "branches") return `branch:${pattern}`;
   if (type === "custom") return `custom:${pattern}`;
   return undefined;
