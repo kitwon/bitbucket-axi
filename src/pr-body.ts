@@ -87,14 +87,14 @@ export async function validatePrDescription(description: Json): Promise<string> 
 // Reads a body file as exact UTF-8 text. JSON transport escapes control
 // characters, but parsing the JSON restores the original characters and
 // trailing newlines; no trim or platform-specific newline conversion is done.
-export function readPrBodyFile(path: string): string {
+export function readPrBodyFile(path: string, subject: "description" | "reply" = "description"): string {
   let bytes: Buffer;
   try {
     bytes = readFileSync(path);
   } catch {
     throw new AxiError(`cannot read --body-file: ${path}`, "VALIDATION_ERROR", [
       "Pass a readable UTF-8 file path",
-      "The description was not sent",
+      `The ${subject} was not sent`,
     ]);
   }
   try {
@@ -102,7 +102,7 @@ export function readPrBodyFile(path: string): string {
   } catch {
     throw new AxiError(`--body-file is not valid UTF-8: ${path}`, "VALIDATION_ERROR", [
       "Save the Markdown as UTF-8 and retry",
-      "The description was not sent",
+      `The ${subject} was not sent`,
     ]);
   }
 }

@@ -70,7 +70,9 @@ When omitted, `bitbucket-axi` scans git remotes for a `bitbucket.org` repository
 | `credential-helper` | Git credential helper supplying stored HTTPS credentials (invoked by `git`) |
 | `repo view` | Show repository details |
 | `pr list` | List pull requests |
-| `pr view <id>` | Show one pull request; use `--full` for complete text |
+| `pr view <id>` | Show one pull request with `--full` for complete text |
+| `pr comments <id>` | List all pages of pull request comments, including inline comments and replies |
+| `pr reply <id> --parent <comment-id> --body-file <path>` | Post a threaded reply with the file's exact UTF-8 text |
 | `pr create` | Create a pull request |
 | `pr watch <id>` | Follow the PR head and report one native pipeline attached to that exact PR and commit |
 | `pipeline list` | List pipeline runs |
@@ -79,6 +81,14 @@ When omitted, `bitbucket-axi` scans git remotes for a `bitbucket.org` repository
 | `api [method] <path>` | Call any Bitbucket Cloud REST API v2.0 path; `--file` sends a multipart upload |
 
 Run `bitbucket-axi --help` or `bitbucket-axi <command> --help` for the complete, concise flag reference.
+
+Use `--json` on `api`, `pr list`, `pr view`, `pr comments`, `pipeline list`, and `pipeline view` to read complete API data. `api`, `pr view`, and `pipeline view` return the response body. An empty `api` response yields `null`. `pr list` and `pipeline list` return one API page with its pagination metadata. Their `--fields` flags select columns in TOON output. `pr comments` follows every page and returns a single array, including deleted and edited records when Bitbucket returns them. On failure, JSON mode exits nonzero and prints an error object with `http_status` for HTTP errors.
+
+```sh
+bitbucket-axi api GET /repositories/{workspace}/{repo}/pullrequests/42 --json -R acme/widgets
+bitbucket-axi pr comments 42 --json -R acme/widgets
+bitbucket-axi pr reply 42 --parent 123 --body-file reply.md -R acme/widgets
+```
 
 `pr watch` selects only native `pipeline_pullrequest_target` runs whose full commit hash and pull request ID match the watched PR. It follows head changes and watches one pipeline selector at a time, printing the selected build with its selector. When several selectors qualify it lists them and exits `3` unless `--selector` names one, instead of guessing. `--selector` accepts `default`, `branch:<pattern>`, `custom:<pattern>` or `pull-requests:<pattern>`, and a native selector pattern is always watched as its own selector. A failed or stopped run is confirmed by rereading the PR and relisting its head, so a newer attempt on the same head or a new head is followed; the head is reread again before reporting a result. A plausible target that does not prove its PR identity is never treated as a pass. Progress goes to stderr; one result goes to stdout. The deadline bounds requests, pagination and rate-limit waits; the credential lookup that precedes the first request runs synchronously and cannot be interrupted, so a locked keychain prompt can delay the watch past its deadline. Exit codes: `0` passed, `1` failed/error/stopped/expired/unknown, `3` inconclusive (PR closed, unidentified target, several selectors, a result left unconfirmed at the deadline, or conflicting results for one build), `8` still active, no matching pipeline, or rate limited at the deadline, `130` interrupted.
 

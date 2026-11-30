@@ -199,9 +199,10 @@ export function requiredFlag(parsed: ParsedArgs, name: string): string {
 }
 
 export function positiveId(value: string, label: string): number {
-  if (!/^\d+$/.test(value) || Number(value) < 1)
+  const id = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(id) || id < 1)
     throw new AxiError(`${label} must be a positive integer`, "VALIDATION_ERROR");
-  return Number(value);
+  return id;
 }
 
 export function boundedInt(
